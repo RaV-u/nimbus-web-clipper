@@ -257,13 +257,84 @@ export type OwnershipFindings = {
   readonly coverage: OwnershipCoverage;
 };
 
+/** One on-call shift as the `oncall` lane renders it (a projection of the gateway's `OncallNowShift`). */
+export type OncallShiftView = {
+  readonly userName: string;
+  readonly scheduleName: string | null;
+  readonly policyName: string | null;
+  readonly level: number | null;
+  readonly endMs: number | null;
+  readonly isMe: boolean;
+  readonly source: "pagerduty" | "jsm";
+};
+
+/** Who is on call, as the `oncall` lane renders it. */
+export type OncallNow = {
+  readonly status: "ok" | "none_on_call" | "no_match" | "no_data";
+  readonly shifts: readonly OncallShiftView[];
+  readonly next: readonly OncallShiftView[];
+  readonly sources: readonly {
+    readonly source: "pagerduty" | "jsm";
+    readonly stale: boolean;
+  }[];
+  readonly gaps: readonly string[];
+};
+
+/** A titled, possibly link-less row of the `oncall` brief. */
+export type OncallLink = { readonly title: string; readonly url: string | null };
+
+/**
+ * The `oncall` lane's payload: a PROJECTION of the gateway's `OncallBrief`
+ * (Nimbus `packages/gateway/src/agents/_lib/oncall-types.ts`), holding only what
+ * the renderer reads. Wire nesting is kept (`incident`, `binding`) so the guard
+ * is idempotent over its own output - `sanitiseState` re-runs it on every read.
+ */
+export type OncallFindings = {
+  readonly kind: "oncall";
+  readonly incident: { readonly openedAtMs: number | null };
+  /** `lastSyncMs`, not the wire's `ageMs`: an age frozen at generation time goes stale under cache replay. */
+  readonly syncFreshness: {
+    readonly lastSyncMs: number | null;
+    readonly reason: "no_sync_record" | "never_synced" | null;
+  };
+  readonly onCallNow: OncallNow | null;
+  /** Both ids: each `null` means a different section was never looked up (see oncall-view.ts). */
+  readonly binding: {
+    readonly nimbusServiceId: string | null;
+    readonly pagerdutyServiceId: string | null;
+  };
+  readonly deployment:
+    | (OncallLink & {
+        readonly environment: string;
+        readonly startedAtMs: number;
+        readonly conclusion: string;
+      })
+    | null;
+  readonly change:
+    | (OncallLink & {
+        readonly additions: number | null;
+        readonly deletions: number | null;
+        readonly changedFiles: number | null;
+      })
+    | null;
+  readonly ciRun: (OncallLink & { readonly conclusion: string | null }) | null;
+  readonly messages: readonly OncallLink[];
+  readonly priorIncidents: readonly (OncallLink & {
+    readonly closed: boolean;
+    readonly resolvedAtMs: number | null;
+    readonly resolvedByEmail: string | null;
+  })[];
+  readonly counts: { readonly messages: number; readonly priorIncidents: number };
+};
+
 /**
  * The per-lane structured payload. ONE ARM PER SLICE: `why` in C8.1,
  * `glossary` and `decisions` in C8.2, the four lanes C8.3 shipped link-less
  * on purpose (`expert`, `impact`, `catchup`, `ownership`) — two of which,
  * `expert` and `catchup`, gained an item-id resolver and clickable evidence
  * in 2026-09-08-a-title-you-can-follow; `impact` and `ownership` stay
- * link-less, having no item id to resolve (see their own comments above).
+ * link-less, having no item id to resolve (see their own comments above);
+ * and `oncall` in C11.2, whose rows carry their own URLs on the wire.
  *
  * A lane whose arm does not exist yet behaves exactly like a guard rejection —
  * no findings, prose body, and its gaps and provenance still render.
@@ -275,7 +346,8 @@ export type LaneFindings =
   | ExpertFindings
   | ImpactFindings
   | CatchupFindings
-  | OwnershipFindings;
+  | OwnershipFindings
+  | OncallFindings;
 
 /**
  * `itemId -> the URL the index holds for it`. Absent id = not resolved (either
