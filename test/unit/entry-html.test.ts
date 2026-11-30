@@ -15,7 +15,7 @@ function queriedIds(source: string): Set<string> {
 }
 
 function htmlIds(source: string): Set<string> {
-  return new Set([...source.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
+  return new Set([...source.matchAll(/(?:^|\s)id="([^"]+)"/g)].map((match) => match[1]));
 }
 
 describe.each(entries)("%s ↔ %s", (scriptPath, htmlPath) => {
@@ -41,4 +41,8 @@ it("reports an id removed from the matching HTML", () => {
   const missing = [...queriedIds(script)].filter((id) => !htmlIds(html.replace(' id="queue-count"', "")).has(id));
 
   expect(missing).toEqual(["queue-count"]);
+});
+
+it("does not treat data-id as an id attribute", () => {
+  expect(htmlIds('<span data-id="queue-count"></span>')).toEqual(new Set());
 });
