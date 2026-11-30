@@ -20,17 +20,15 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 /**
  * Deliberately-dangling references: a path cited to say the document is GONE.
  *
- * `ROADMAP.md` cites the browser-gateway-client design spec precisely to explain that it
- * "was written and merged in the gateway repo — then pruned from that repo once the
- * feature it specified shipped", and that the briefs beneath it, "not that now-pruned
- * document, are the current authority". The citation is the point; resolving it is not.
+ * Empty today. Its one entry was the old `ROADMAP.md`'s citation of the
+ * browser-gateway-client design spec, made to say that spec had been pruned; the
+ * roadmap rewrite of 2026-11-30 dropped the citation, and the new roadmap cites no
+ * spec path at all.
  *
  * Add to this list only when the SURROUNDING PROSE tells the reader the file is gone.
  * A reference that merely happens to be broken belongs in the failure list, not here.
  */
-const INTENTIONALLY_PRUNED = new Set<string>([
-  "docs/superpowers/specs/2026-08-01-browser-gateway-client-design.md",
-]);
+const INTENTIONALLY_PRUNED = new Set<string>([]);
 
 /** Files that cite specs: the roadmap, the architecture reference, and source comments. */
 function filesThatCiteSpecs(): string[] {
@@ -84,5 +82,82 @@ describe("references to docs/superpowers resolve", () => {
       ? readdirSync(plansDir).filter((f) => f.endsWith(".md"))
       : [];
     expect(leftovers).toEqual([]);
+  });
+});
+
+/**
+ * GitHub's heading slug, close enough for this repo's headings: lower-case, drop
+ * everything but letters, digits, spaces and hyphens, then spaces become hyphens
+ * (so "Phase 1 — Today's gateway" → "phase-1--todays-gateway"). Repeated slugs get
+ * GitHub's "-1", "-2" suffixes.
+ */
+function headingSlugs(markdown: string): Set<string> {
+  const seen = new Map<string, number>();
+  const slugs = new Set<string>();
+  for (const line of markdown.split("\n")) {
+    const m = /^#{1,6} (.+)$/.exec(line);
+    if (m === null) continue;
+    const base = (m[1] ?? "")
+      .toLowerCase()
+      .replaceAll(/[^a-z0-9 _-]/g, "")
+      .replaceAll(" ", "-");
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    slugs.add(n === 0 ? base : `${base}-${n}`);
+  }
+  return slugs;
+}
+
+/** The roadmap is linked into by anchor from several docs, and links into itself. */
+function filesThatLinkIntoTheRoadmap(): string[] {
+  const out = ["README.md", "CONTRIBUTING.md", "CLAUDE.md"].map((f) => resolve(ROOT, f));
+  const docsDir = resolve(ROOT, "docs");
+  for (const entry of readdirSync(docsDir)) {
+    if (entry.endsWith(".md")) out.push(join(docsDir, entry));
+  }
+  return out.filter((f) => existsSync(f));
+}
+
+describe("links into ROADMAP.md resolve", () => {
+  test("every ROADMAP.md#anchor, and every #anchor inside the roadmap, names a real heading", () => {
+    const roadmap = readFileSync(resolve(ROOT, "ROADMAP.md"), "utf8");
+    const slugs = headingSlugs(roadmap);
+    const broken: string[] = [];
+    for (const file of filesThatLinkIntoTheRoadmap()) {
+      // Capture the WHOLE fragment, up to whatever ends the link, so a valid prefix
+      // with trailing text (`#upstream-asks_missing`) or a capital is checked, not
+      // silently truncated to the part that happens to resolve.
+      for (const m of readFileSync(file, "utf8").matchAll(/ROADMAP\.md#([^)\s"'`>]+)/g)) {
+        if (!slugs.has(m[1] ?? "")) broken.push(`${file.slice(ROOT.length + 1)} -> #${m[1]}`);
+      }
+    }
+    for (const m of roadmap.matchAll(/\]\(#([^)\s]+)\)/g)) {
+      if (!slugs.has(m[1] ?? "")) broken.push(`ROADMAP.md -> #${m[1]}`);
+    }
+    expect(broken).toEqual([]);
+  });
+});
+
+describe("code comments do not cite roadmap item numbers", () => {
+  test("no `roadmap <number>` or `Roadmap Phase <number>` in src/ or test/", () => {
+    // The roadmap holds only unbuilt work and was renumbered on 2026-11-30 (its
+    // "1.1" is now a different feature from the old "1.1"), so a number cited
+    // from code goes stale silently. Cite architecture.md for shipped work.
+    const offenders: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry);
+        if (statSync(full).isDirectory()) walk(full);
+        else if (entry.endsWith(".ts") && entry !== "doc-references.test.ts") {
+          const src = readFileSync(full, "utf8");
+          for (const m of src.matchAll(/roadmap(?: phase)? \d/gi)) {
+            offenders.push(`${full.slice(ROOT.length + 1)}: ${m[0]}`);
+          }
+        }
+      }
+    };
+    walk(resolve(ROOT, "src"));
+    walk(resolve(ROOT, "test"));
+    expect(offenders).toEqual([]);
   });
 });

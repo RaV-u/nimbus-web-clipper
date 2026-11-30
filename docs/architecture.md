@@ -824,13 +824,13 @@ decideAmbient (src/background/ambient.ts) — PURE, the whole decision
 The Options prerequisite this slice discovered — that `github.com`,
 `gitlab.com`, `bitbucket.org` and Jira Cloud had no row at all, and so no way
 to be granted page access, because the Grant button lives on a row — is C1.4's
-gap, not this feature's; see C1.4 in [`ROADMAP.md`](../ROADMAP.md) for what
-closed it.
+gap, not this feature's. C1.4 closed it with built-in rows in the
+**Recognised surfaces** list, which carry grant and revoke but no Remove.
 
 ## A second way into the panel (Phase C1.5)
 
-C1.3 shipped the panel behind `Alt+Shift+R`, and — as the roadmap's own
-2026-08-11 correction records — the popup's **Show related** button, which
+C1.3 shipped the panel behind `Alt+Shift+R`, and — as a 2026-08-11 correction
+to the old roadmap recorded (git history) — the popup's **Show related** button, which
 means the panel was never actually reachable by hotkey alone. What was still
 true is that `suggested_key` in the manifest is exactly that, a *suggestion*:
 when another extension already holds `Alt+Shift+R`, the browser leaves the
@@ -1052,8 +1052,8 @@ exactly the shape each agent's own scope expects, no more.
 - **Abort is deferred, not shipped.** C2.2 named it in the roadmap, but
   `agents.*` has no upstream cancellation — no `AbortController`, no job
   registry a cancel could target. A UI-only "abort" that just stopped polling
-  would claim to cancel a run that is, in fact, still going. See ROADMAP.md's
-  C2.2 entry for the correction.
+  would claim to cancel a run that is, in fact, still going. A real cancel is
+  listed in [`ROADMAP.md`](../ROADMAP.md#upstream-asks)'s upstream asks.
 
 ### Which lanes appear where
 
@@ -1111,6 +1111,17 @@ refused with `not_resolved` under a header naming the item just picked.
 the candidate set that resolve produced** — an id the gateway never offered is
 refused. The carried item is typed `ResolveCandidate`, not `ResolvedItem`, so
 nothing downstream can read a `modifiedAt` that a picked candidate does not have.
+
+**Known limitation: the URL-parametrised lanes still ask about the page.** The
+picked id is honoured by the client and is `expert`'s title source on a PR, but
+every lane whose request carries a URL sends the **page's** `resolveUrl`: `impact`
+and `why` on a PR (`{ prUrl }` / `fileOrPrUrl`), and `why`, `expert` and
+`ownership` on an `issue` or an `incident` (`{ itemUrl }`). The gateway
+re-resolves that URL, finds it ambiguous again, and answers with a miss or a gap
+under a header naming the item the user just picked. Sending
+`ResolveCandidate.url` would help only where candidates have distinct URLs —
+exactly not the ambiguous case — so the real fix is an upstream **`itemId` arm**
+on those agents. It is listed in the roadmap's upstream asks.
 
 **`term` — a selection.** `glossary` skips the recogniser gate and the resolve
 call entirely: `POST /v1/agents/glossary` takes `{ term }` and no URL, and the
@@ -1507,7 +1518,7 @@ checks closed unions (`status`, `reason`, `source`) against literal arrays and
 is idempotent over its own projection, since state sanitising re-runs it on the
 stored one. The cost is a copy that can drift; the mitigation is the usual one —
 any mismatch falls back to the prose `brief`. Moving `OncallBrief` into the SDK
-is a recorded follow-up (`ROADMAP.md` § C11.2). `itemIdsOf` returns `[]` for it:
+is a recorded follow-up (`ROADMAP.md` § Not tied to a gateway phase). `itemIdsOf` returns `[]` for it:
 its findings carry their own URLs, never item ids to resolve.
 
 **The renderer is focused on purpose** (`src/panel/findings/oncall-view.ts`). It
