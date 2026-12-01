@@ -11,9 +11,17 @@ import { fallbackBody } from "./fallback.ts";
 import { parsePublishedAt, readPageMeta } from "./page-meta.ts";
 
 function metaDescription(doc: Document): string | undefined {
-  const el = doc.querySelector('meta[name="description"]');
-  const content = el?.getAttribute("content") ?? undefined;
-  return content !== undefined && content.trim() !== "" ? content : undefined;
+  const standard = doc
+    .querySelector('meta[name="description"]')
+    ?.getAttribute("content") ?? undefined;
+  if (standard !== undefined && standard.trim() !== "") {
+    return standard;
+  }
+
+  const openGraph = doc
+    .querySelector('meta[property="og:description"]')
+    ?.getAttribute("content") ?? undefined;
+  return openGraph !== undefined && openGraph.trim() !== "" ? openGraph : undefined;
 }
 
 /**
