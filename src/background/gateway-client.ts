@@ -159,13 +159,16 @@ export async function confirmPair(
   doFetch: FetchLike = fetch,
 ): Promise<{ ok: true; token: string; label: string } | { ok: false; reason: PairError }> {
   let res: Response;
+  let body: unknown;
   try {
-    res = await postJson(doFetch, origin, "pairConfirm", { code }, {}, PAIR_TIMEOUT_MS);
+    const exchange = await postJson(doFetch, origin, "pairConfirm", { code }, {}, PAIR_TIMEOUT_MS);
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return { ok: false, reason: "unreachable" };
   }
   if (res.status === 200) {
-    const data = await readJson(res);
+    const data = body;
     if (isObject(data) && typeof data["token"] === "string" && typeof data["label"] === "string") {
       return { ok: true, token: data["token"], label: data["label"] };
     }
@@ -198,8 +201,11 @@ export async function probeHealth(origin: string, doFetch: FetchLike = fetch): P
     return false;
   }
   let res: Response;
+  let body: unknown;
   try {
-    res = await getJsonAt(doFetch, endpointUrl(origin, "health"), {}, HEALTH_TIMEOUT_MS);
+    const exchange = await getJsonAt(doFetch, endpointUrl(origin, "health"), {}, HEALTH_TIMEOUT_MS);
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     // Connection refused, DNS failure, or the 800ms abort. All mean "not here".
     return false;
@@ -207,14 +213,9 @@ export async function probeHealth(origin: string, doFetch: FetchLike = fetch): P
   if (!res.ok) {
     return false;
   }
-  // Shape-check the body: something else listening on 7474 can return 200.
-  //
-  // `readJson` is deliberately OUTSIDE the try above, and that is safe: it is
-  // total — it catches its own `res.json()` rejection and returns null (see
-  // http-json.ts), so a non-JSON body from whatever else is on this port yields
-  // `null` here, not a throw. Do not widen the try to cover it; a catch that can
-  // never fire reads as a real failure mode to the next person.
-  const data = await readJson(res);
+  // Shape-check the body inside the same timeout as the fetch. Something else
+  // listening on 7474 can return 200 with an invalid or stalled body.
+  const data = body;
   return isObject(data) && data["status"] === "ok";
 }
 
@@ -238,15 +239,18 @@ export async function getConnectors(
   doFetch: FetchLike = fetch,
 ): Promise<ReadonlyMap<string, ConnectorHealth> | null> {
   let res: Response;
+  let body: unknown;
   try {
-    res = await getJson(doFetch, origin, "connectors", {}, {}, CONNECTORS_TIMEOUT_MS);
+    const exchange = await getJson(doFetch, origin, "connectors", {}, {}, CONNECTORS_TIMEOUT_MS);
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return null;
   }
   if (res.status !== 200) {
     return null;
   }
-  return parseConnectorHealth(await readJson(res));
+  return parseConnectorHealth(body);
 }
 
 export async function postClip(
@@ -256,8 +260,9 @@ export async function postClip(
   doFetch: FetchLike = fetch,
 ): Promise<ClipPostResult> {
   let res: Response;
+  let body: unknown;
   try {
-    res = await postJson(
+    const exchange = await postJson(
       doFetch,
       origin,
       "ingest",
@@ -265,11 +270,13 @@ export async function postClip(
       { authorization: `Bearer ${token}` },
       CLIP_TIMEOUT_MS,
     );
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return { ok: false, reason: "unreachable" };
   }
   if (res.status === 200) {
-    const data = await readJson(res);
+    const data = body;
     if (isObject(data) && (data["status"] === "created" || data["status"] === "updated")) {
       return { ok: true, status: data["status"] };
     }
@@ -301,8 +308,9 @@ export async function postRelated(
   doFetch: FetchLike = fetch,
 ): Promise<{ ok: true; items: RelatedHit[] } | { ok: false; reason: RelatedError }> {
   let res: Response;
+  let body: unknown;
   try {
-    res = await postJson(
+    const exchange = await postJson(
       doFetch,
       origin,
       "related",
@@ -310,11 +318,13 @@ export async function postRelated(
       { authorization: `Bearer ${token}` },
       RELATED_TIMEOUT_MS,
     );
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return { ok: false, reason: "unreachable" };
   }
   if (res.status === 200) {
-    const data = await readJson(res);
+    const data = body;
     if (isObject(data) && Array.isArray(data["items"])) {
       const parsed = data["items"].map(parseRelatedHit);
       if (parsed.every((h): h is RelatedHit => h !== null)) {
