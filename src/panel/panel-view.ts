@@ -27,6 +27,7 @@ import { renderExpertFindings } from "./findings/expert-view.ts";
 import { renderGlossaryFindings } from "./findings/glossary-view.ts";
 import { renderHuddleFindings } from "./findings/huddle-view.ts";
 import { renderImpactFindings } from "./findings/impact-view.ts";
+import { renderJanitorFindings } from "./findings/janitor-view.ts";
 import { renderOncallFindings } from "./findings/oncall-view.ts";
 import { renderOwnershipFindings } from "./findings/ownership-view.ts";
 import { renderGaps, renderProvenance } from "./findings/shared-view.ts";
@@ -276,6 +277,12 @@ export interface PanelState {
    * `renderShell` a fifth positional argument.
    */
   readonly navAway?: { readonly pinnedRef: string | null; readonly onReread: () => void };
+  /**
+   * One line the panel owes the user about a gesture it could not carry out —
+   * today, "still used?" asked of a gateway that cannot answer it here. Rendered
+   * between the header and the lanes, as text, with `role="status"`.
+   */
+  readonly notice?: string;
   /**
    * The pending "about to fetch" confirm target — set the moment the Fetch
    * button (or a rate-limited Try again) is clicked, cleared on Send or
@@ -954,13 +961,14 @@ export function renderCapturePreview(
  *
  * `itemUrls` is threaded through to `expert` and `catchup` ONLY — the two
  * lanes `itemIdsOf` (item-urls.ts) resolves ids for, and the only two whose
- * renderer accepts the map. The other seven keep the 3-argument signature:
- * `why`, `glossary`, `decisions` and `oncall` already carry a URL on the wire,
- * and `impact`/`ownership`/`huddle` have no item id to link at all (see
+ * renderer accepts the map. None of the other eight takes it: `why`,
+ * `glossary`, `decisions` and `oncall` already carry a URL on the wire, and
+ * `impact`/`ownership`/`huddle`/`janitor` have no item id to link at all (see
  * item-urls.ts's own comment) — so there is nothing for a map to add there, and
- * no reason to widen seven signatures that gain no new behaviour. `hasGaps` is
- * threaded to `huddle` ONLY, for the same reason: it is the one renderer whose
- * empty answer means something different when a gap says who was not asked.
+ * no reason to widen signatures that gain no new behaviour. `hasGaps` is
+ * threaded to `huddle` and `janitor` ONLY, for the same reason: they are the two
+ * fan-out answers whose empty result means something different when a gap says
+ * who was not asked. (`janitor` takes no `nowMs`: nothing in it is a timestamp.)
  */
 function renderFindings(
   doc: Document,
@@ -988,6 +996,8 @@ function renderFindings(
       return renderOncallFindings(doc, findings, nowMs);
     case "huddle":
       return renderHuddleFindings(doc, findings, nowMs, hasGaps);
+    case "janitor":
+      return renderJanitorFindings(doc, findings, hasGaps);
   }
 }
 
@@ -1139,6 +1149,15 @@ function renderFailedLaneBody(
     );
     return;
   }
+  if (state.reason === "no_resource") {
+    // The resource lane's `no_term`: unreachable from this UI (the lane runs only a
+    // ready ref), the honest answer to a forged or stale message. No Re-run, for
+    // the same reason — the remedy is a selection.
+    box.append(
+      line(doc, "nimbus-related__status", "Select a resource id first — this lane needs one."),
+    );
+    return;
+  }
   if (state.reason === "stale") {
     box.append(line(doc, "nimbus-related__status", "This run is gone — re-run it."));
     box.append(actionButton(doc, "nimbus-related__action", "Re-run", () => onRerun?.()));
@@ -1195,10 +1214,10 @@ function renderFailedLaneBody(
  * Renders the body of one agent lane — never the shared "related" lane, which
  * keeps its own `relatedBody` render path.
  *
- * Re-run is offered for five of the ten `AgentError` reasons — `not_paired`,
+ * Re-run is offered for five of the eleven `AgentError` reasons — `not_paired`,
  * `stale`, `unreachable`, `server_error`, `agent_failed` — and withheld for the
- * other five (`unauthorized`, `insufficient_scope`, `unsupported`,
- * `not_resolved`, `no_term`).
+ * other six (`unauthorized`, `insufficient_scope`, `unsupported`,
+ * `not_resolved`, `no_term`, `no_resource`).
  *
  * `stale`/`unreachable`/`server_error` are transport-level blips, and
  * `agent_failed` means the run reached the agent and it could not answer (which a
@@ -1347,6 +1366,13 @@ export function renderShell(
   shell.append(renderShellTop(doc, state, onChoose, onFetch, onCapture, onRecapture));
   if (state.captureRefusal !== undefined) {
     shell.append(renderCaptureRefusal(doc, state.captureRefusal));
+  }
+  if (state.notice !== undefined) {
+    const notice = doc.createElement("p");
+    notice.className = "nimbus-related__status nimbus-panel__notice";
+    notice.setAttribute("role", "status");
+    notice.textContent = state.notice;
+    shell.append(notice);
   }
   if (state.navAway !== undefined) {
     shell.append(renderNavAway(doc, state.navAway));

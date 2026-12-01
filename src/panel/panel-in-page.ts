@@ -47,6 +47,8 @@ import {
   laneCanRun,
   laneContextFrom,
   laneRequestInput,
+  type ResourceState,
+  resourceStateFrom,
   showsRelated,
   type TermState,
   termStateFrom,
@@ -320,12 +322,17 @@ interface NimbusHost extends HTMLElement {
   [PANEL_STATE_HOOK]?: () => PanelHostState;
 }
 
+/** What the panel says when "still used?" cannot be asked here (spec §3). */
+const CANT_ANSWER_STILL_USED =
+  "Nimbus can't answer “still used?” here — pair this browser with your gateway, or check that your gateway offers it.";
+
 /**
  * Where an intent other than a lane or a selection lands focus, inside the
  * panel body. A `Record`, so a new `PanelIntent` arm without a target is a type
  * error here rather than an intent that silently focuses nothing. Each falls
  * back to the panel's heading when its target is not on screen.
  */
+
 const INTENT_FOCUS: Record<Exclude<PanelIntent["kind"], "selection" | "lane">, string> = {
   deploy: ".nimbus-deploy__title",
   related: laneTitleSelector("related"),
@@ -685,6 +692,7 @@ function createPanel(
     glossary: { kind: "collapsed" },
     oncall: { kind: "collapsed" },
     huddle: { kind: "collapsed" },
+    janitor: { kind: "collapsed" },
     impact: { kind: "collapsed" },
     expert: { kind: "collapsed" },
     why: { kind: "collapsed" },
@@ -698,6 +706,7 @@ function createPanel(
     glossary: false,
     oncall: false,
     huddle: false,
+    janitor: false,
     impact: false,
     expert: false,
     why: false,
@@ -720,6 +729,21 @@ function createPanel(
    * The ANSWER outlives both: its run is keyed on no page (`{kind:"summoned"}`).
    */
   let summoned: AgentLane[] = [];
+  /**
+   * The resource id the user asked "still used?" about (`janitor`), set only by
+   * that gesture — never by a mount snapshot, and never alongside a term. Per
+   * page, like `term`: `reread()` clears it, and it goes with the panel on close.
+   */
+  let resource: ResourceState = { kind: "none" };
+  /**
+   * Bumped whenever `resource` changes (and on `reread`). A resource lane's run and
+   * polls capture it and drop their answer when it moved on, so ref A's verdict can
+   * never paint under ref B's title — a sequence, not a ref comparison, so asking
+   * A, then B, then A again cannot let the first A's late answer through.
+   */
+  let resourceSeq = 0;
+  /** One line about a gesture this panel could not carry out (see PanelState.notice). */
+  let notice: string | null = null;
   /**
    * The selection a `related` menu entry (or palette selection intent) asked
    * Related about, kept so a LATER selection-less `loadRelated()` asks about it
@@ -837,7 +861,14 @@ function createPanel(
       offered: offeredLanes,
       term,
       summoned,
+      resource,
     });
+  }
+
+  /** Has this resource lane's question moved on since `seq` was taken? Always
+   *  false for any other lane. */
+  function resourceMovedOn(lane: AgentLane, seq: number): boolean {
+    return LANE_RULES[lane].input === "resource" && seq !== resourceSeq;
   }
 
   function clearLanePoll(lane: AgentLane): void {
@@ -861,6 +892,10 @@ function createPanel(
    *  stops the loop rather than polling forever. */
   async function pollLane(lane: AgentLane): Promise<void> {
     const gen = generation;
+    // A resource lane's poll can never go out without its ref: every change of
+    // `resource` bumps `resourceSeq` and clears this lane's timer (`takeStillUsed`,
+    // `reread`), so a poll only ever runs for the ref its run was sent with.
+    const seq = resourceSeq;
     let res: unknown;
     try {
       // The SAME extra input the run sent — the two messages key one cache
@@ -880,7 +915,7 @@ function createPanel(
       // state on screen rather than guessing a new one.
       return;
     }
-    if (closed || gen !== generation) {
+    if (closed || gen !== generation || resourceMovedOn(lane, seq)) {
       // The panel was torn down while this poll was in flight, OR a re-read
       // moved it on to a different item — either way, there's nothing left to
       // repaint, and scheduling another tick would poll — and, via
@@ -1086,6 +1121,9 @@ function createPanel(
     // lifted from the old one.
     term = { kind: "none" };
     summoned = [];
+    resource = { kind: "none" };
+    resourceSeq += 1;
+    notice = null;
     relatedSelection = null;
     relatedBody = (doc) => renderError(doc, "Loading…");
     relatedExpanded = true;
@@ -1125,6 +1163,7 @@ function createPanel(
       return;
     }
     const gen = generation;
+    const seq = resourceSeq;
     laneInFlight.add(lane);
     // Optimistic: show progress immediately rather than leaving the lane
     // blank for a first expand, or leaving a stale failure message and its
@@ -1143,7 +1182,7 @@ function createPanel(
         ...laneRequestInput(lane, laneContext()),
       });
     } catch {
-      if (closed || gen !== generation) {
+      if (closed || gen !== generation || resourceMovedOn(lane, seq)) {
         // Checked BEFORE the delete below: a `reread` already cleared this
         // lane's OLD entry (see `reread`) and a fresh toggle may since have
         // added a NEW one for a genuinely in-flight run. Deleting here
@@ -1156,7 +1195,7 @@ function createPanel(
       paint();
       return;
     }
-    if (closed || gen !== generation) {
+    if (closed || gen !== generation || resourceMovedOn(lane, seq)) {
       // See `closed`'s own doc comment: a response landing after teardown
       // must not repaint a detached body or start a fresh poll timer that
       // `stopAgentPolls` has already run past. A re-read bumping `generation`
@@ -1358,6 +1397,7 @@ function createPanel(
           ...(fetchPreviewState === undefined ? {} : { fetchPreview: fetchPreviewState }),
           ...(capturePreviewState === undefined ? {} : { capturePreview: capturePreviewState }),
           ...(captureRefusal === null ? {} : { captureRefusal }),
+          ...(notice === null ? {} : { notice }),
         },
         (c) => {
           chosen = c;
@@ -1868,7 +1908,9 @@ function createPanel(
    *    lane must never run against a different item than the pinned one.
    * 2. A selection goes straight to `applySelection`, even while the header is
    *    loading — today's menu behaviour; it sets `term` before it paints or runs.
-   *    It also drops any parked intent: the last gesture wins.
+   *    It also drops any parked intent: the last gesture wins. The exception is a
+   *    `still-used` selection, which parks like a lane intent: the roster decides
+   *    whether its lane may exist, so nothing is sent before the header lands.
    * 3. Anything else waits in `pendingIntent` while the header is loading.
    * 4. Otherwise it is applied now (`applyResolvedIntent`).
    */
@@ -1904,6 +1946,25 @@ function createPanel(
 
   /** Steps 2–4 of `applyIntent`: the pin names the item the tab is on. */
   function applyOnPinnedItem(intent: PanelIntent): void {
+    if (intent.kind === "selection" && intent.intent === "still-used") {
+      pendingIntent = null;
+      if (header.kind === "loading") {
+        // Unlike `define`, this waits for the header: the roster decides whether
+        // the lane may exist at all, and nothing may be sent before it is known.
+        // The resource is NOT taken yet — a gesture that supersedes this one before
+        // the header lands must leave no janitor lane behind — but the snapshot term
+        // is dropped now, so no Definition lane flashes up meanwhile.
+        dropSnapshotTerm();
+        notice = null;
+        paint();
+        pendingIntent = intent;
+        return;
+      }
+      takeStillUsed(intent.text);
+      applyStillUsed();
+      return;
+    }
+    notice = null;
     if (intent.kind === "selection") {
       // The last gesture wins and runs never queue: a lane parked while the
       // header loads must not also run once it lands.
@@ -1931,6 +1992,64 @@ function createPanel(
     if (intent.kind === "deploy" && target !== heading) {
       target.scrollIntoView({ block: "nearest" });
     }
+  }
+
+  /**
+   * Drop a term nobody asked about — a fresh mount's snapshot of the live
+   * selection, whose glossary lane was never run. A definition the user DID ask
+   * for (its lane has left `collapsed`) is kept, poll and all: a still-used
+   * gesture answers a different question, and must not wipe this one or leave its
+   * poll asking with no term.
+   */
+  function dropSnapshotTerm(): void {
+    if (laneState.glossary.kind === "collapsed") {
+      term = { kind: "none" };
+      clearLanePoll("glossary");
+    }
+  }
+
+  /**
+   * Take in a "still used?" selection: it drops the mount snapshot's term (see
+   * `dropSnapshotTerm`) and becomes the resource. A different question than the one on screen
+   * supersedes it: the old run's latch and poll timer are dropped, its answers
+   * will be discarded (`resourceSeq`), and the lane starts again from collapsed.
+   */
+  function takeStillUsed(text: string): void {
+    const next = resourceStateFrom(text);
+    dropSnapshotTerm();
+    notice = null;
+    if (JSON.stringify(next) !== JSON.stringify(resource)) {
+      resource = next;
+      resourceSeq += 1;
+      clearLanePoll("janitor");
+      laneInFlight.delete("janitor");
+      laneState.janitor = { kind: "collapsed" };
+    }
+    paint();
+  }
+
+  /**
+   * Ask the janitor lane, once the header (and so the roster) is known. A gateway
+   * that cannot answer here — it does not offer the lane, its roster could not be
+   * read, or this browser is not paired — gets one line rather than nothing: the
+   * menu entry is on every selection, so silence would look like a broken click.
+   * The ask is withdrawn, so a later reload of this view cannot surface it unasked.
+   */
+  function applyStillUsed(): void {
+    if (!visibleLanes(laneContext()).some((visible) => visible.lane === "janitor")) {
+      resource = { kind: "none" };
+      resourceSeq += 1;
+      notice = CANT_ANSWER_STILL_USED;
+      paint();
+      heading.focus();
+      return;
+    }
+    expandLane("janitor");
+    const kind = laneState.janitor.kind;
+    if (kind === "collapsed" || kind === "failed") {
+      sendAgentRun("janitor").catch(() => undefined);
+    }
+    focusIn(laneTitleSelector("janitor"));
   }
 
   /**
