@@ -18,6 +18,23 @@ import type { ClipPayload } from "../../src/shared/clip.ts";
 import type { RelatedQuery } from "../../src/shared/related.ts";
 
 const ORIGIN = "http://127.0.0.1:8765";
+function hangingJsonRes(signal: AbortSignal): Response {
+  return {
+    status: 200,
+    ok: true,
+    headers: new Headers(),
+    json: () =>
+      new Promise((_resolve, reject) => {
+        const abort = () => reject(new DOMException("aborted", "AbortError"));
+        if (signal.aborted) {
+          abort();
+        } else {
+          signal.addEventListener("abort", abort, { once: true });
+        }
+      }),
+  } as Response;
+}
+
 function jsonRes(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -242,6 +259,38 @@ describe("timeout", () => {
     const p = postClip(ORIGIN, "tok", payload, doFetch);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(await p).toEqual({ ok: false, reason: "unreachable" });
+  });
+
+  test("GET timeout stays armed while a 200 response body is stalled", async () => {
+    let signal: AbortSignal | undefined;
+    const doFetch = (_url: string, init?: RequestInit) => {
+      signal = init?.signal as AbortSignal;
+      return Promise.resolve(hangingJsonRes(signal));
+    };
+    const p = getConnectors(ORIGIN, doFetch);
+    await vi.runAllTimersAsync();
+    expect(signal?.aborted).toBe(true);
+    await expect(p).resolves.toBeNull();
+  });
+
+  test("POST timeout stays armed while a 200 response body is stalled", async () => {
+    const payload = {
+      url: "https://ex.com/p",
+      title: "T",
+      mode: "article" as const,
+      body: "b",
+      tags: [],
+      capturedAt: 1,
+    };
+    let signal: AbortSignal | undefined;
+    const doFetch = (_url: string, init?: RequestInit) => {
+      signal = init?.signal as AbortSignal;
+      return Promise.resolve(hangingJsonRes(signal));
+    };
+    const p = postClip(ORIGIN, "tok", payload, doFetch);
+    await vi.runAllTimersAsync();
+    expect(signal?.aborted).toBe(true);
+    await expect(p).resolves.toEqual({ ok: false, reason: "unreachable" });
   });
 
   // The GET core's half of the same rule: every bearer read the panel waits on
