@@ -63,21 +63,34 @@ export function parseRetryAfterMs(header: string | null): number {
  * The timeout bounds the wait for HEADERS: it is cleared once the `Response`
  * arrives, before any route reads its (small) body.
  */
+type TimedJsonResponse = { response: Response; body: unknown };
+
+/**
+ * Keep the same timeout armed through headers and JSON parsing. A fetch promise
+ * resolves at headers; the body is a separate stream and must be read inside
+ * the timeout callback as well.
+ */
 async function postJsonAt(
   doFetch: FetchLike,
   url: string,
   body: unknown,
   headers: Record<string, string>,
   timeoutMs: number,
-): Promise<Response> {
-  return await withTimeout(timeoutMs, (signal) =>
-    doFetch(url, {
+  readForbiddenBody = false,
+): Promise<TimedJsonResponse> {
+  return await withTimeout(timeoutMs, async (signal) => {
+    const response = await doFetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify(body),
       signal,
-    }),
-  );
+    });
+    const parsedBody =
+      response.ok || (readForbiddenBody && response.status === 403)
+        ? await readJson(response, signal)
+        : null;
+    return { response, body: parsedBody };
+  });
 }
 
 async function postJson(
@@ -87,8 +100,16 @@ async function postJson(
   body: unknown,
   headers: Record<string, string>,
   timeoutMs: number,
-): Promise<Response> {
-  return postJsonAt(doFetch, endpointUrl(origin, endpoint), body, headers, timeoutMs);
+  readForbiddenBody = false,
+): Promise<TimedJsonResponse> {
+  return postJsonAt(
+    doFetch,
+    endpointUrl(origin, endpoint),
+    body,
+    headers,
+    timeoutMs,
+    readForbiddenBody,
+  );
 }
 
 /** The URL-taking core of a GET — see `postJsonAt`'s doc comment. */
@@ -97,14 +118,20 @@ async function getJsonAt(
   url: string,
   headers: Record<string, string>,
   timeoutMs: number,
-): Promise<Response> {
-  return await withTimeout(timeoutMs, (signal) =>
-    doFetch(url, {
+  readForbiddenBody = false,
+): Promise<TimedJsonResponse> {
+  return await withTimeout(timeoutMs, async (signal) => {
+    const response = await doFetch(url, {
       method: "GET",
       headers,
       signal,
-    }),
-  );
+    });
+    const parsedBody =
+      response.ok || (readForbiddenBody && response.status === 403)
+        ? await readJson(response, signal)
+        : null;
+    return { response, body: parsedBody };
+  });
 }
 
 async function getJson(
@@ -114,9 +141,16 @@ async function getJson(
   query: Record<string, string>,
   headers: Record<string, string>,
   timeoutMs: number,
-): Promise<Response> {
+  readForbiddenBody = false,
+): Promise<TimedJsonResponse> {
   const qs = new URLSearchParams(query).toString();
-  return getJsonAt(doFetch, `${endpointUrl(origin, endpoint)}?${qs}`, headers, timeoutMs);
+  return getJsonAt(
+    doFetch,
+    `${endpointUrl(origin, endpoint)}?${qs}`,
+    headers,
+    timeoutMs,
+    readForbiddenBody,
+  );
 }
 
 export async function confirmPair(
