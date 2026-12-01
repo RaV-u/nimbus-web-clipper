@@ -30,12 +30,11 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
  * Run `exchange` under an abort timer that stays armed until `exchange` settles,
  * and is cleared then — on success, on failure, and after the abort itself.
  *
- * WHAT the timeout bounds is whatever the callback awaits, and the two shapes in
- * this folder differ on purpose. A callback that returns the bare `Response`
- * (`gateway-client.ts`'s request cores, `brief-client.ts`'s `send`) bounds the
- * wait for HEADERS only. One that also reads the body (`scopedGet`, the agent
- * roster read, the public deploy reads) bounds the whole exchange, so a gateway
- * that answers 200 and then hangs its body stream is still cut off.
+ * WHAT the timeout bounds is whatever the callback awaits. The gateway-client
+ * request cores read successful JSON bodies (and scoped 403 bodies) before they
+ * return, so their timeout covers headers and body. `scopedGet`, the agent
+ * roster read, and public deploy reads do the same. `brief-client.ts`'s `send`
+ * intentionally returns a bare Response and therefore only bounds headers.
  */
 export async function withTimeout<T>(
   timeoutMs: number,
@@ -54,9 +53,9 @@ export async function withTimeout<T>(
  * The body, or `null` when there isn't one that parses.
  *
  * A gateway behind a proxy can answer HTML on an error, and a killed connection
- * can truncate a body mid-object. Neither may throw out of a route's `await`:
- * every caller here is reached from a `void`-ed handler, where a rejection
- * surfaces as an unhandled rejection rather than a reason the user can act on.
+ * can truncate a body mid-object. Without an aborted request signal, neither may
+ * throw out of a route's `await`. When a supplied signal aborts, its rejection
+ * must propagate so the request can take its timeout/unreachable path.
  */
 export async function readJson(res: Response, signal?: AbortSignal): Promise<unknown> {
   try {
