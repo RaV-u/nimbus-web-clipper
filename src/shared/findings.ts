@@ -21,8 +21,10 @@ import type {
   DecisionEvidence,
   ExpertFinding,
   ExtractionSource,
+  FederatedItemLite,
   GlossaryEntry,
   GlossaryMatchedVia,
+  HuddleContribution,
   ImpactFinding,
   OwnershipCoverage,
   OwnershipTargetView,
@@ -327,6 +329,49 @@ export type OncallFindings = {
   readonly counts: { readonly messages: number; readonly priorIncidents: number };
 };
 
+/** One teammate's item, as the `huddle` lane renders it: the SDK's `FederatedItemLite`,
+ *  field for field (its `snippet` shortened by the guard). */
+export type HuddleItem = Readonly<FederatedItemLite>;
+
+/** Per group, how many of a teammate's items the projection did not keep. */
+export type HuddleOmitted = {
+  readonly prs: number;
+  readonly tickets: number;
+  readonly incidents: number;
+};
+
+/**
+ * The `huddle` lane's payload: a PROJECTION of the SDK's `HuddleBrief`.
+ *
+ * Each contribution's `peerId` is DROPPED here, not merely left unrendered: it
+ * is an opaque federation id, not a name, so no contribution can show it. The
+ * reader sees `who`, or "A paired teammate" when `who` is null. (A gateway GAP
+ * about an unreachable teammate may still name one by id — gaps are the
+ * gateway's own words, rendered as sent; an upstream ask.)
+ *
+ * `query` is KEPT, unlike every other lane's echo of its own request: the panel
+ * sent `{}` and never chose the window, so `query.sinceMs` is the only place
+ * the reader learns how far back "recent" reaches. It stays nested as on the wire
+ * so the guard is idempotent over its own output - `sanitiseState` re-runs it.
+ *
+ * BOUNDED, unlike the wire: the gateway sends up to 50 items per teammate per
+ * namespace, repeated once per namespace, with 280-character snippets. The guard
+ * drops the repeats, keeps each group's newest `HUDDLE_GROUP_MAX` and counts the
+ * rest in `omitted`, and shortens snippets — so a team's answer fits the run
+ * store's findings budget instead of silently falling back to prose.
+ */
+export type HuddleFindings = {
+  readonly kind: "huddle";
+  readonly query: { readonly sinceMs: number };
+  readonly contributions: readonly {
+    readonly who: HuddleContribution["who"];
+    readonly prs: readonly HuddleItem[];
+    readonly tickets: readonly HuddleItem[];
+    readonly incidents: readonly HuddleItem[];
+    readonly omitted: HuddleOmitted;
+  }[];
+};
+
 /**
  * The per-lane structured payload. ONE ARM PER SLICE: `why` in C8.1,
  * `glossary` and `decisions` in C8.2, the four lanes C8.3 shipped link-less
@@ -334,7 +379,8 @@ export type OncallFindings = {
  * `expert` and `catchup`, gained an item-id resolver and clickable evidence
  * in 2026-09-08-a-title-you-can-follow; `impact` and `ownership` stay
  * link-less, having no item id to resolve (see their own comments above);
- * and `oncall` in C11.2, whose rows carry their own URLs on the wire.
+ * `oncall` in C11.2, whose rows carry their own URLs on the wire; and `huddle`,
+ * whose federated items carry neither an item id nor a URL.
  *
  * A lane whose arm does not exist yet behaves exactly like a guard rejection —
  * no findings, prose body, and its gaps and provenance still render.
@@ -347,7 +393,8 @@ export type LaneFindings =
   | ImpactFindings
   | CatchupFindings
   | OwnershipFindings
-  | OncallFindings;
+  | OncallFindings
+  | HuddleFindings;
 
 /**
  * `itemId -> the URL the index holds for it`. Absent id = not resolved (either

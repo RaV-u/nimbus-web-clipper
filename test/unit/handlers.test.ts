@@ -659,22 +659,23 @@ describe("handleResolve", () => {
     });
   });
 
-  it("makes no gateway call for an unrecognised page", async () => {
+  // Unpaired: a token-bearing roster read is impossible, so no request at all and
+  // no `offeredLanes` — the response is exactly what it was before summoned lanes.
+  it("makes no gateway call for an unrecognised page when unpaired", async () => {
     let called = false;
     const res = await handleResolve(
       {
         getOrigins: async () => [],
-        getConnection: async () => ({
-          origin: "http://127.0.0.1:8765",
-          token: "t",
-          label: "MacBook",
-        }),
+        getConnection: async () => null,
         resolveItem: async () => {
           called = true;
           return { ok: false, reason: "server_error" };
         },
         readConnectorHealth: async () => null,
-        readAgentRoster: async () => ({ unavailable: true }),
+        readAgentRoster: async () => {
+          called = true;
+          return { unavailable: true };
+        },
         resolveFile: async () => ({
           ok: true as const,
           resolution: { kind: "unsupported" as const },
@@ -689,6 +690,48 @@ describe("handleResolve", () => {
       ok: true,
       recognition: { ok: false, reason: "unknown-host" },
       outcome: { kind: "not-indexed", fetchable: false },
+    });
+  });
+
+  // Paired: one roster read, so the palette and panel can offer a summoned lane on
+  // a page no recogniser knows — and still no resolve.
+  it("reads the roster, and only the roster, for an unrecognised page when paired", async () => {
+    let resolves = 0;
+    let rosterReads = 0;
+    const res = await handleResolve(
+      {
+        getOrigins: async () => [],
+        getConnection: async () => ({
+          origin: "http://127.0.0.1:8765",
+          token: "t",
+          label: "MacBook",
+        }),
+        resolveItem: async () => {
+          resolves++;
+          return { ok: false, reason: "server_error" };
+        },
+        readConnectorHealth: async () => null,
+        readAgentRoster: async (origin, token) => {
+          rosterReads++;
+          expect([origin, token]).toEqual(["http://127.0.0.1:8765", "t"]);
+          return { names: ["huddle", "glossary"], version: null };
+        },
+        resolveFile: async () => ({
+          ok: true as const,
+          resolution: { kind: "unsupported" as const },
+        }),
+      },
+      { kind: "resolve", pageUrl: "https://example.com/whatever" },
+    );
+
+    expect(resolves).toBe(0);
+    expect(rosterReads).toBe(1);
+    expect(res).toEqual({
+      kind: "resolve",
+      ok: true,
+      recognition: { ok: false, reason: "unknown-host" },
+      outcome: { kind: "not-indexed", fetchable: false },
+      offeredLanes: ["glossary", "huddle"],
     });
   });
 
@@ -2313,6 +2356,97 @@ describe("handleAgentRun — the glossary lane takes a term", () => {
       { kind: "term", term: "canary" },
       { kind: "term", term: "blast radius" },
     ]);
+  });
+});
+
+describe("handleAgentRun — a summoned lane takes nothing from the page", () => {
+  const conn = { origin: "http://127.0.0.1:8765", token: "t", label: "chrome", pairedAt: 0 };
+
+  function deps(seen: Array<{ agent: string; params: unknown }>, subjects: unknown[] = []) {
+    return {
+      getOrigins: async () => {
+        throw new Error("a summoned lane must not consult the recogniser's origins");
+      },
+      getConnection: async () => conn,
+      resolveItem: async () => {
+        throw new Error("a summoned lane must not resolve the page");
+      },
+      readAgentRoster: async () => ({ unavailable: true as const }),
+      invokeAgent: async (_o: string, _t: string, agent: string, params: unknown) => {
+        seen.push({ agent, params });
+        return { ok: true as const, runId: "r1" };
+      },
+      getRun: async () => null,
+      putRun: async (run: { subject: unknown }) => {
+        subjects.push(run.subject);
+      },
+    };
+  }
+
+  // The throwing deps are the assertion: no origins read, no resolve.
+  it("invokes huddle with an empty body on a page no recogniser knows", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    const subjects: unknown[] = [];
+    const res = await handleAgentRun(deps(seen, subjects), {
+      kind: "agent-run",
+      lane: "huddle",
+      pageUrl: "https://wiki.internal.example/runbooks/deploy",
+    });
+    expect(res.state).toEqual({ kind: "running", runId: "r1" });
+    expect(seen).toEqual([{ agent: "huddle", params: {} }]);
+    expect(subjects).toEqual([{ kind: "summoned" }]);
+  });
+
+  // The page reaches the gateway only as `pageUrl` on the message, which a summoned
+  // lane never reads — and a picked item id, were a forged message to carry one,
+  // is not forwarded either.
+  it("sends none of the message's page fields", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    await handleAgentRun(deps(seen), {
+      kind: "agent-run",
+      lane: "huddle",
+      pageUrl: "https://github.com/a/b/pull/1",
+      itemId: "gh-1",
+    });
+    expect(seen[0]?.params).toEqual({});
+  });
+
+  it("still needs a pairing", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    const res = await handleAgentRun(
+      { ...deps(seen), getConnection: async () => null },
+      { kind: "agent-run", lane: "huddle", pageUrl: "https://example.com" },
+    );
+    expect(res.state).toEqual({ kind: "failed", reason: "not_paired" });
+    expect(seen).toEqual([]);
+  });
+
+  // One team catch-up, not one per tab: the gateway fans out to every paired
+  // teammate, so a run started on page A must be the one page B polls.
+  it("shares one run across pages", async () => {
+    const stored: { subject: unknown; lane: string; state: unknown }[] = [];
+    const runDeps = {
+      ...deps([]),
+      putRun: async (run: { subject: unknown; lane: string; state: unknown }) => {
+        stored.push(run);
+      },
+    };
+    await handleAgentRun(runDeps, {
+      kind: "agent-run",
+      lane: "huddle",
+      pageUrl: "https://a.example/one",
+    });
+    const res = await handleAgentState(
+      {
+        ...runDeps,
+        getRun: async (subject: unknown, lane: string) =>
+          (stored.find(
+            (r) => JSON.stringify(r.subject) === JSON.stringify(subject) && r.lane === lane,
+          ) ?? null) as never,
+      },
+      { kind: "agent-state", lane: "huddle", pageUrl: "https://b.example/two" },
+    );
+    expect(res.state).toEqual({ kind: "running", runId: "r1" });
   });
 });
 

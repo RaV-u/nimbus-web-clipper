@@ -304,6 +304,79 @@ describe("agent-run-store", () => {
     expect(await getRun(subject, "impact", NOW)).toMatchObject({ runId: "run_file_impact" });
   });
 
+  it("round-trips a summoned subject through storage", async () => {
+    await putRun(
+      {
+        subject: { kind: "summoned" },
+        lane: "huddle",
+        runId: "run_huddle",
+        state: { kind: "done", brief: "B" },
+        expiresAtMs: NOW + 1000,
+      },
+      NOW,
+    );
+    expect(await getRun({ kind: "summoned" }, "huddle", NOW)).toMatchObject({
+      runId: "run_huddle",
+    });
+  });
+
+  it("drops a stored entry whose subject kind it does not know", async () => {
+    chrome.storage.local.set({
+      agentRuns: {
+        [realKey("nope", "", "huddle")]: {
+          subject: { kind: "nope" },
+          lane: "huddle",
+          runId: "r1",
+          state: { kind: "done", brief: "B" },
+          expiresAtMs: NOW + 1000,
+          writtenAtMs: NOW,
+        },
+      },
+    });
+    expect(await listRunning(NOW)).toEqual([]);
+    expect(await getRun({ kind: "nope" } as never, "huddle", NOW)).toBeNull();
+  });
+
+  // ONE summoned run can exist (its subject has no fields), so a larger budget for it
+  // adds a bounded 48 KB to the store's worst case — and a team of ten, five items a
+  // group, does not fit in 16 KB.
+  it("keeps a team-sized huddle answer that a page lane's budget would drop", async () => {
+    // Distinct, newest first: the shape the guard leaves, so its re-run on read
+    // (`sanitiseState`) changes nothing.
+    const five = () =>
+      Array.from({ length: 5 }, (_, i) => ({
+        title: "t".repeat(80),
+        snippet: "s".repeat(140),
+        service: "github",
+        modifiedAt: 10 - i,
+      }));
+    const contribution = {
+      who: "Ada",
+      prs: five(),
+      tickets: five(),
+      incidents: five(),
+      omitted: { prs: 0, tickets: 0, incidents: 0 },
+    };
+    const findings = {
+      kind: "huddle" as const,
+      query: { sinceMs: 1 },
+      contributions: Array.from({ length: 10 }, () => contribution),
+    };
+    expect(new TextEncoder().encode(JSON.stringify(findings)).length).toBeGreaterThan(16 * 1024);
+    await putRun(
+      {
+        subject: { kind: "summoned" },
+        lane: "huddle",
+        runId: "r",
+        state: { kind: "done", brief: "B", findings },
+        expiresAtMs: NOW + 1000,
+      },
+      NOW,
+    );
+    const got = await getRun({ kind: "summoned" }, "huddle", NOW);
+    expect(got?.state.kind === "done" && got.state.findings).toEqual(findings);
+  });
+
   it("keys two files in one repo separately", async () => {
     // subjectValue joins repo and coordinate with the key separator precisely so one
     // file's cached run cannot be served for another.

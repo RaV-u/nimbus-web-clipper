@@ -80,7 +80,13 @@ export type RunSubject =
    * repository — and the same path in two repositories — are different subjects,
    * and a key that dropped either would serve one file's run for the other.
    */
-  | { readonly kind: "file"; readonly repo: string; readonly refAndPath: string };
+  | { readonly kind: "file"; readonly repo: string; readonly refAndPath: string }
+  /**
+   * A summoned lane (`huddle`). No fields: it takes no input, so the lane in the
+   * key is the whole subject — ONE run shared across every page it is asked on,
+   * and the gateway's fan-out to teammates runs once per TTL, not once per tab.
+   */
+  | { readonly kind: "summoned" };
 
 export interface StoredRun {
   readonly subject: RunSubject;
@@ -98,6 +104,9 @@ export interface StoredRun {
 const KEY_SEP = "\u0000";
 
 function subjectValue(subject: RunSubject): string {
+  if (subject.kind === "summoned") {
+    return "";
+  }
   if (subject.kind === "item") {
     return subject.id;
   }
@@ -117,6 +126,9 @@ function makeKey(subject: RunSubject, lane: AgentLane): string {
 function isRunSubject(v: unknown): v is RunSubject {
   if (!isObject(v)) {
     return false;
+  }
+  if (v["kind"] === "summoned") {
+    return true;
   }
   if (v["kind"] === "item") {
     return typeof v["id"] === "string";
@@ -248,6 +260,19 @@ const exclusively = createWriteChain();
  */
 export const MAX_FINDINGS_BYTES = 16 * 1024;
 
+/**
+ * The budget for a SUMMONED run (`huddle`): one answer about a whole team, where
+ * every other lane answers about one page. Raising it is bounded by construction —
+ * `{kind:"summoned"}` has no fields, so ONE such run exists per lane, adding at
+ * most 48 KB to the store's 256 KB worst case. The projection bounds the answer
+ * too (`huddleFindingsFrom`); this is what lets a team of ten keep its grouped view.
+ */
+export const MAX_SUMMONED_FINDINGS_BYTES = 64 * 1024;
+
+function findingsBudget(subject: RunSubject): number {
+  return subject.kind === "summoned" ? MAX_SUMMONED_FINDINGS_BYTES : MAX_FINDINGS_BYTES;
+}
+
 /** `findings` plus `itemUrls`, measured together — the map is counted in the
  *  SAME budget `findings` alone used to be measured against, never a bound of
  *  its own. `itemUrls` is `undefined` on every lane but `expert`/`catchup`
@@ -302,7 +327,7 @@ export function putRun(run: StoredRun, nowMs: number): Promise<void> {
   const bounded =
     run.state.kind === "done" &&
     run.state.findings !== undefined &&
-    findingsAndUrlsBytes(run.state.findings, run.state.itemUrls) > MAX_FINDINGS_BYTES
+    findingsAndUrlsBytes(run.state.findings, run.state.itemUrls) > findingsBudget(run.subject)
       ? { ...run, state: withoutFindings(run.state) }
       : run;
   return exclusively(async () => {
@@ -385,7 +410,7 @@ export function putItemUrls(
     // the map is measured on its own merit rather than skipped because its
     // usual companion is already gone.
     const bounded =
-      findingsAndUrlsBytes(found.state.findings, itemUrls) > MAX_FINDINGS_BYTES
+      findingsAndUrlsBytes(found.state.findings, itemUrls) > findingsBudget(found.subject)
         ? withoutFindings(merged)
         : merged;
     await storageSet(STORE_KEY, {

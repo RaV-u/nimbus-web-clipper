@@ -596,11 +596,15 @@ export type ResolveResponse =
        * failed is a far larger claim than the one we failed to check. Same
        * fail-open as `connector`, above.
        *
+       * Except for a SUMMONED lane (`huddle`), which absent HIDES: it never
+       * rendered before the roster existed, so not knowing is no reason to offer it.
+       *
        * Absent is NOT the same as "we did not learn", though, and reading it that
        * way is how the wrong lanes get offered. A roster read that failed outright
        * still sends a PRESENT, narrowed list on a surface whose lanes need an arm
        * only a new enough gateway serves (`issue`, `incident`) — the lanes we could
-       * not confirm are withheld, the rest are not. It is `offeredLanes`
+       * not confirm are withheld, the rest are not — and on an unrecognised page,
+       * paired, it is always present (`offeredOnAnyPage`). It is `offeredLanes`
        * (`background/agents-capability.ts`) that decides which of the two a failed
        * read produces, per surface, and the reasoning lives there.
        */
@@ -820,9 +824,9 @@ function isIntentText(v: unknown): v is string {
   return typeof v === "string" && v !== "" && v.length <= MAX_INTENT_TEXT;
 }
 
-/** A page lane only: the term lane's question is a selection, sent as one. */
-function isPageLane(v: unknown): v is AgentLane {
-  return isAgentLane(v) && LANE_RULES[v].input === "page";
+/** A page or summoned lane: the term lane's question is a selection, sent as one. */
+function isIntentLane(v: unknown): v is AgentLane {
+  return isAgentLane(v) && LANE_RULES[v].input !== "term";
 }
 
 /**
@@ -842,7 +846,7 @@ export function isPanelIntent(v: unknown): v is PanelIntent {
     );
   }
   if (kind === "lane") {
-    return isPageLane(v["lane"]);
+    return isIntentLane(v["lane"]);
   }
   return typeof kind === "string" && BARE_INTENT_KINDS.has(kind);
 }

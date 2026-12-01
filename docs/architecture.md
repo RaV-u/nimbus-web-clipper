@@ -410,7 +410,8 @@ panel-in-page.ts  ──{ kind:"resolve", pageUrl: location.href }──►  ser
                     ┌──────────────┴───────────────┐
                     │                              │
               not recognised                  recognised
-              (no gateway call)         { product, kind, ref, resolveUrl }
+              (no resolve call;         { product, kind, ref, resolveUrl }
+               paired: roster only)
                     │                              │
                     │                    resolveItem(resolveUrl)
                     │                    GET /v1/items/resolve?url=
@@ -1024,11 +1025,11 @@ exactly the shape each agent's own scope expects, no more.
   renderer for the lane that answered. `findings` narrows into `LaneState.done`
   as a typed `LaneFindings` — one arm per agent — and is rendered by a per-lane
   module under `src/panel/findings/`, never by `panel-view.ts` parsing `brief`
-  itself. **All eight lanes render it as of C11.2**: `why` (C8.1), `glossary`
+  itself. **All nine lanes render it as of Phase 1.3**: `why` (C8.1), `glossary`
   and `decisions` (C8.2), `expert`, `impact`, `ownership` and `catchup`
-  (C8.3), then `oncall` (C11.2) — see "The typed lane answer: projection, guard, renderer" below for
+  (C8.3), `oncall` (C11.2), then `huddle` (Phase 1.3) — see "The typed lane answer: projection, guard, renderer" below for
   how an arm is structured, and "What can be linked, and what cannot" for which
-  of the eight carry a URL, a resolvable id, or neither. The `textContent` rule
+  of the nine carry a URL, a resolvable id, or neither. The `textContent` rule
   above is unchanged; it now applies **per field** rather than to one blob — a
   `findings` string (`why`'s `title` and `detail`, `glossary`'s `definition`,
   `decisions`' `statement` and `rationale`, and every string field the other
@@ -1059,7 +1060,7 @@ exactly the shape each agent's own scope expects, no more.
 
 `LANE_RULES` (`src/shared/types.ts`) says what each lane needs before it can be
 asked anything. It is a discriminated union, not a table of independent fields,
-because the two arms are exclusive and each carries something the other must not
+because the arms are exclusive and each carries something the others must not
 have:
 
 - `{input: "page", surfaces}` — the lane's whole input comes from the page. Since
@@ -1072,6 +1073,9 @@ have:
   `"home"` is, and "Item lanes vs. service lanes" below for the item surfaces.
 - `{input: "term"}` — the lane's input is a selection the user made, so a surface
   list would be meaningless. `glossary` is the only member.
+- `{input: "summoned"}` — the lane takes no input at all and appears only when the
+  user asks for it by name. `huddle` is the only member; see "Summoned lanes"
+  below.
 
 `impact` and `expert` were previously gated on "the page resolved to an item"
 alone, so a resolved Jira issue or Jenkins build offered *What breaks if it
@@ -1156,6 +1160,67 @@ silently, which is the worst way for this to fail. A panel also snapshots any
 live selection when it mounts, so the lane appears — collapsed — without a menu
 entry at all; that is the convenience path, and the menu is the contract.
 
+#### Summoned lanes (Phase 1.3 · team catch-up)
+
+`huddle` answers "what has my team been doing?": `POST /v1/agents/huddle` with
+`{}`, and the gateway fans out to the owner's paired teammates
+(`nimbus team pair`) and returns each one's recent pull requests, tickets and
+incidents. Nothing from the page is sent, so the lane belongs on no surface: it
+appears when the user picks *What has my team been doing?* in the command palette,
+which sends the ordinary `{kind:"lane", lane:"huddle"}` intent. The message guard
+(`isPanelIntent`) accepts a page or a summoned lane there; the term lane still
+only crosses as a selection. Browser-triggered fan-out was confirmed with the
+gateway owner as intended for this agent.
+
+- **It fails closed on an unknown roster.** `offered === null` means "filter
+  nothing" to a page or term lane — that is what they rendered before the roster
+  existed. A summoned lane never rendered before, so not knowing is no reason to
+  offer it: `lanesFor` shows it only when the roster names it, and `offeredLanes`
+  withholds it from the list an unreadable roster yields on an item surface.
+- **The roster is read on an unrecognised page.** That is where a summoned lane
+  is most likely to be asked for, and `offeredLanes` needs a `SurfaceKind` such a
+  page does not have, so `handleResolve` returns `offeredOnAnyPage(roster)`
+  there — one `GET /v1/agents`, only when paired (it carries the token), and
+  still no resolve call. The ambient cue never triggers it: `decideAmbient` stops
+  at an unrecognised page before resolving, so only the user opening the panel or
+  palette costs the read.
+- **One run, shared across pages.** The run is cached under
+  `RunSubject {kind:"summoned"}` — no fields, the lane in the key is the whole
+  subject — so the fan-out runs once per run TTL, not once per tab. The panel's
+  summoned set is per view: `reread()` (a single-page-app navigation) and close
+  both clear it, like the term; the answer outlives both in the cache.
+- **The answer** follows the C8 pattern. `HuddleFindings` drops each
+  contribution's `peerId` in the guard — an opaque federation id is not a name —
+  so a contribution shows `who`, or "A paired teammate". Gap text is the
+  gateway's own and rendered as sent: a gap about an unreachable teammate with no
+  display name names them by peer id, with the error the gateway saw (an upstream
+  ask). Items carry no URL and none is built from a title, so there are no links.
+  Gaps render from the lane body like every lane's, identical ones once (the
+  gateway repeats a gap per namespace it queried). An empty list with no gap
+  renders "No activity from your team in the last <window>", the window being the
+  gateway's own `query.sinceMs`; with a gap it renders nothing of its own, since
+  "no activity" would be a claim about teammates nobody could ask.
+- **Bounded.** The gateway sends up to 50 items per teammate per namespace —
+  repeated once per namespace — with 280-character snippets. The guard drops the
+  repeats, keeps each group's five newest (saying "and N more") and shortens
+  snippets to 140 characters; a summoned run's findings budget is 64 KB, not 16,
+  which is safe because only one summoned run exists. A team past that falls back
+  to the prose brief, like any lane over budget.
+- **Before it can answer.** Sent `{}`, the gateway asks the namespaces it has
+  already learned, and it learns one only from a federation query run with a
+  namespace at the terminal. Until then a paired owner sees "no known namespaces
+  — pass --namespace <name>": the gateway's words, aimed at the terminal. An
+  upstream ask: discover namespaces from grants over HTTP.
+- **On a recognised page whose resolve failed** (no `resolve` scope, a timeout)
+  the roster is not carried on the failure arm, so the team row is absent there —
+  fail-closed, and the user still has it on any other page.
+- **Exposure.** Like every lane, the answer renders in the panel's shadow root on
+  the page the user summoned it from. Here that is teammates' ticket and incident
+  titles, not the reader's own index.
+- **A dashboard whose connector is down** still shows a summoned lane: the
+  connector-health gate blanks the lanes whose answers come from that connector,
+  and a teammate's activity does not.
+
 #### Capture as the last resort (Phase C3.2)
 
 Capture is the fallback for a page nothing else can help with, not a second way
@@ -1214,7 +1279,8 @@ SDK seam" below) exists to absorb.
 **The durability that header promises holds only on a recognised page.** A
 resolve request is only ever sent for a page the pure recogniser accepts —
 `handleResolve` (`src/background/handlers.ts`) short-circuits to
-`not-indexed` on an unrecognised URL, before any gateway call, and that gate is
+`not-indexed` on an unrecognised URL, before any resolve call (the one request it
+may make there, paired, is the agent roster — which carries no URL), and that gate is
 deliberate: it is the C1.4 page-access privacy boundary, and loosening it to
 ask the gateway about arbitrary un-configured URLs was considered and
 rejected. So a wiki page captured today can never come back as a resolved
@@ -1834,13 +1900,14 @@ this reason.
 
 ### What can be linked, and what cannot (§4.6)
 
-Exhaustive inventory of every URL and every id across the eight lanes'
-findings, current as of 2026-09-08-a-title-you-can-follow:
+Exhaustive inventory of every URL and every id across the nine lanes'
+findings, current as of Phase 1.3:
 
 | carries a URL | carries a resolvable item id, resolved | carries neither |
 | --- | --- | --- |
 | `why.findings[].url`, `why.changeSubject.url`, `why.itemSubject.url` | `catchup.sections[].items[].itemId` | `impact` |
 | `decisions.entries[].evidence[].url` | `expert.ranked[].evidence[].itemId` | `ownership` |
+| | | `huddle` (a teammate's federated items: no id, no URL) |
 | `glossary.entries[].topSources[].url` | | |
 | `oncall.deployment.url`, `.change.url`, `.ciRun.url`, `.messages[].url`, `.priorIncidents[].url` | | |
 
@@ -1863,7 +1930,7 @@ a sibling of `findings` on the stored `done` state (same byte budget, see the
 straight into `findingLink` — a map miss (unresolved id, or no map at all on
 an older/un-scoped gateway) needs no branch of its own, because `findingLink`
 already renders plain text when its URL argument is absent or unsafe. The
-other six renderers keep their original signatures; only the two lanes that
+other seven renderers keep their original signatures; only the two lanes that
 gained a map take one.
 
 **Resolved once, cached with the run — and no version floor.** Resolution
