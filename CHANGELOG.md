@@ -17,6 +17,13 @@ Releases are tag-driven (`vX.Y.Z`); see [README](./README.md#releasing) and `pub
   gateway is shown by the name it gave, and an action linked to an incident or
   approved by a standing rule says so.
 
+- **Ask about this page.** In the command palette (`Alt+Shift+K`), *Ask about
+  this page* opens a research brief with the page you are on already picked —
+  even on a site you have not granted page access to — and the cursor in the
+  question box. On a dashboard page, where there is no *Related items* row, it
+  is the palette's first row, so `Alt+Shift+K` then Enter now asks rather than
+  clips.
+
 ### Fixed
 
 - **The Activity page no longer calls things clients that are not.** A model, a
