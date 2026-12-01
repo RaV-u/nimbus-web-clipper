@@ -447,23 +447,27 @@ export async function resolveItem(
   | { ok: false; reason: ResolveError; scopeGap?: RawScopeGap }
 > {
   let res: Response;
+  let body: unknown;
   try {
-    res = await getJson(
+    const exchange = await getJson(
       doFetch,
       origin,
       "resolve",
       { url: pageUrl },
       { authorization: `Bearer ${token}` },
       RESOLVE_TIMEOUT_MS,
+      true,
     );
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return { ok: false, reason: "unreachable" };
   }
   if (res.status === 200) {
-    const outcome = parseResolveBody(await readJson(res));
+    const outcome = parseResolveBody(body);
     return outcome === null ? { ok: false, reason: "server_error" } : { ok: true, outcome };
   }
-  return await scopedRouteFailure(res);
+  return await scopedRouteFailure(res, body);
 }
 
 function parseFileResolution(v: unknown): FileResolution | null {
@@ -510,20 +514,24 @@ export async function resolveFile(
   | { ok: false; reason: ResolveError; scopeGap?: RawScopeGap }
 > {
   let res: Response;
+  let body: unknown;
   try {
-    res = await getJson(
+    const exchange = await getJson(
       doFetch,
       origin,
       "resolveFile",
       { service, repo, refAndPath },
       { authorization: `Bearer ${token}` },
       RESOLVE_TIMEOUT_MS,
+      true,
     );
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return { ok: false, reason: "unreachable" };
   }
   if (res.status === 200) {
-    const resolution = parseFileResolution(await readJson(res));
+    const resolution = parseFileResolution(body);
     return resolution === null ? { ok: false, reason: "server_error" } : { ok: true, resolution };
   }
   // An ANSWER, not a failure — so it is checked before the shared ladder, whose
@@ -531,7 +539,7 @@ export async function resolveFile(
   if (res.status === 404) {
     return { ok: true, resolution: { kind: "unsupported" } };
   }
-  return await scopedRouteFailure(res);
+  return await scopedRouteFailure(res, body);
 }
 
 /** The route's own cap: more than 100 raw `?id=` params gets `400 too_many_ids`,
@@ -615,18 +623,21 @@ export async function resolveItemIds(
     query.append("id", id);
   }
   let res: Response;
+  let body: unknown;
   try {
-    res = await getJsonAt(
+    const exchange = await getJsonAt(
       doFetch,
       `${endpointUrl(origin, "resolveIds")}?${query.toString()}`,
       { authorization: `Bearer ${token}` },
       RESOLVE_TIMEOUT_MS,
     );
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return { ok: false, reason: "failed" };
   }
   if (res.status === 200) {
-    const rows = parseResolveIdsBody(await readJson(res));
+    const rows = parseResolveIdsBody(body);
     return rows === null ? { ok: false, reason: "failed" } : { ok: true, items: rows };
   }
   if (res.status === 404) {
@@ -682,23 +693,27 @@ export async function fetchItem(
   { ok: true; outcome: FetchOutcome } | { ok: false; reason: FetchError; scopeGap?: RawScopeGap }
 > {
   let res: Response;
+  let body: unknown;
   try {
-    res = await postJson(
+    const exchange = await postJson(
       doFetch,
       origin,
       "itemsFetch",
       { url: pageUrl },
       { authorization: `Bearer ${token}` },
       FETCH_TIMEOUT_MS,
+      true,
     );
+    res = exchange.response;
+    body = exchange.body;
   } catch (err) {
     return { ok: false, reason: isAbortError(err) ? "timeout" : "unreachable" };
   }
   if (res.status === 200) {
-    const outcome = parseFetchBody(await readJson(res));
+    const outcome = parseFetchBody(body);
     return outcome === null ? { ok: false, reason: "server_error" } : { ok: true, outcome };
   }
-  return await scopedRouteFailure(res);
+  return await scopedRouteFailure(res, body);
 }
 
 /** `POST /v1/agents/{agent}` — invoke, returning a run id to poll. */
@@ -714,19 +729,23 @@ export async function invokeAgent(
   | { ok: false; reason: "busy"; retryAfterMs: number }
 > {
   let res: Response;
+  let body: unknown;
   try {
-    res = await postJsonAt(
+    const exchange = await postJsonAt(
       doFetch,
       `${endpointUrl(origin, "agents")}/${encodeURIComponent(agent)}`,
       params,
       { authorization: `Bearer ${token}` },
       AGENT_TIMEOUT_MS,
+      true,
     );
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return { ok: false, reason: "unreachable" };
   }
   if (res.status === 202) {
-    const data = await readJson(res);
+    const data = body;
     return isObject(data) && typeof data["runId"] === "string"
       ? { ok: true, runId: data["runId"] }
       : { ok: false, reason: "server_error" };
@@ -738,7 +757,7 @@ export async function invokeAgent(
       retryAfterMs: parseRetryAfterMs(res.headers.get("retry-after")),
     };
   }
-  return await scopedRouteFailure(res);
+  return await scopedRouteFailure(res, body);
 }
 
 /** The terminal answer a 200 body can carry, or a `server_error` when it is malformed. */
@@ -828,23 +847,27 @@ export async function getAgentRun(
   | { ok: false; reason: AgentError; scopeGap?: RawScopeGap }
 > {
   let res: Response;
+  let body: unknown;
   try {
-    res = await getJsonAt(
+    const exchange = await getJsonAt(
       doFetch,
       `${endpointUrl(origin, "agentRuns")}/${encodeURIComponent(runId)}`,
       { authorization: `Bearer ${token}` },
       AGENT_TIMEOUT_MS,
+      true,
     );
+    res = exchange.response;
+    body = exchange.body;
   } catch {
     return { ok: false, reason: "unreachable" };
   }
   if (res.status === 200) {
-    return parseAgentRunBody(await readJson(res));
+    return parseAgentRunBody(body);
   }
   // Checked before the shared ladder, whose generic 404 arm would otherwise
   // report a lost run as `unsupported` — a gateway with no agents surface.
   if (res.status === 404 || res.status === 410) {
     return { ok: false, reason: "stale" };
   }
-  return await scopedRouteFailure(res);
+  return await scopedRouteFailure(res, body);
 }
