@@ -1361,7 +1361,7 @@ function createPanel(
         // nothing — the only lane in this panel that is shown precisely so it can
         // say why it will not ask.
         visible.canRun
-          ? renderLaneBody(doc, laneState[visible.lane], nowMs, runLane(visible.lane))
+          ? renderLaneBody(doc, laneState[visible.lane], nowMs, runLane(visible.lane), visible.lane)
           : renderError(doc, visible.refusal ?? ""),
     }));
     const lanes: Lane[] = showsRelated(laneCtx)
@@ -1457,6 +1457,11 @@ function createPanel(
     if (active.classList.contains("nimbus-related__candidate")) {
       const index = [...body.querySelectorAll(".nimbus-related__candidate")].indexOf(active);
       return () => body.querySelectorAll<HTMLElement>(".nimbus-related__candidate").item(index);
+    }
+    if (active.classList.contains("nimbus-panel__notice")) {
+      // The can't-answer notice takes focus so a screen reader reads it; a repaint
+      // replaces it, and focus must follow it rather than fall out of the panel.
+      return () => body.querySelector<HTMLElement>(".nimbus-panel__notice");
     }
     return () => (active.isConnected ? active : null);
   }
@@ -2041,7 +2046,7 @@ function createPanel(
       resourceSeq += 1;
       notice = CANT_ANSWER_STILL_USED;
       paint();
-      heading.focus();
+      focusIn(".nimbus-panel__notice");
       return;
     }
     expandLane("janitor");
