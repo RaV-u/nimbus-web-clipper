@@ -264,8 +264,9 @@ describe("timeout", () => {
   test("GET timeout stays armed while a 200 response body is stalled", async () => {
     let signal: AbortSignal | undefined;
     const doFetch = (_url: string, init?: RequestInit) => {
-      signal = init?.signal as AbortSignal;
-      return Promise.resolve(hangingJsonRes(signal));
+      const requestSignal = init?.signal as AbortSignal;
+      signal = requestSignal;
+      return Promise.resolve(hangingJsonRes(requestSignal));
     };
     const p = getConnectors(ORIGIN, doFetch);
     await vi.runAllTimersAsync();
@@ -284,8 +285,9 @@ describe("timeout", () => {
     };
     let signal: AbortSignal | undefined;
     const doFetch = (_url: string, init?: RequestInit) => {
-      signal = init?.signal as AbortSignal;
-      return Promise.resolve(hangingJsonRes(signal));
+      const requestSignal = init?.signal as AbortSignal;
+      signal = requestSignal;
+      return Promise.resolve(hangingJsonRes(requestSignal));
     };
     const p = postClip(ORIGIN, "tok", payload, doFetch);
     await vi.runAllTimersAsync();
