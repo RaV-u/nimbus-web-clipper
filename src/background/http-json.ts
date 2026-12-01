@@ -58,10 +58,14 @@ export async function withTimeout<T>(
  * every caller here is reached from a `void`-ed handler, where a rejection
  * surfaces as an unhandled rejection rather than a reason the user can act on.
  */
-export async function readJson(res: Response): Promise<unknown> {
+export async function readJson(res: Response, signal?: AbortSignal): Promise<unknown> {
   try {
     return await res.json();
-  } catch {
+  } catch (error) {
+    // A timeout abort must escape the body parser so the request's caller can
+    // take its normal timeout/unreachable path. Other malformed or empty bodies
+    // remain total and return null.
+    if (signal?.aborted) throw error;
     return null;
   }
 }
@@ -116,8 +120,8 @@ export type ScopeRefusal = { ok: false; reason: "insufficient_scope"; scopeGap?:
  * absent or malformed, it is omitted and the view falls back to generic guidance
  * rather than inventing a command.
  */
-export async function scopeRefusal(res: Response): Promise<ScopeRefusal> {
-  const gap = parseScopeGap(await readJson(res));
+export async function scopeRefusal(res: Response, body?: unknown): Promise<ScopeRefusal> {
+  const gap = parseScopeGap(body === undefined ? await readJson(res) : body);
   return gap === null
     ? { ok: false, reason: "insufficient_scope" }
     : { ok: false, reason: "insufficient_scope", scopeGap: gap };
@@ -138,12 +142,15 @@ export type ScopedRouteFailure =
  * 404/410 is `stale`, an invoke's 429 is `busy` — so those never fall through to
  * the generic arms here.
  */
-export async function scopedRouteFailure(res: Response): Promise<ScopedRouteFailure> {
+export async function scopedRouteFailure(
+  res: Response,
+  body?: unknown,
+): Promise<ScopedRouteFailure> {
   if (res.status === 401) {
     return { ok: false, reason: "unauthorized" };
   }
   if (res.status === 403) {
-    return await scopeRefusal(res);
+    return await scopeRefusal(res, body);
   }
   if (res.status === 404) {
     return { ok: false, reason: "unsupported" };
