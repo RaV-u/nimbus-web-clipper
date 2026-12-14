@@ -2033,3 +2033,78 @@ describe("options: the arms the main flows above never reach", () => {
     expect(sentKinds()).not.toContain("brief-log-clear");
   });
 });
+
+describe("Forget tag history", () => {
+  async function bootForget(reply: (kind: string) => unknown): Promise<void> {
+    harness = installChromeMock();
+    harness.sendMessage.mockImplementation(async (m: unknown) => {
+      const kind = (m as { kind?: string }).kind ?? "";
+      return kind === "tag-history-clear" ? reply(kind) : unpaired;
+    });
+    document.body.innerHTML = `${FIXTURE}<button id="forget-tags" type="button">Forget tag history</button><output id="forget-tags-status"></output>`;
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    await flush();
+  }
+
+  test("a successful clear says so", async () => {
+    await bootForget(() => ({ kind: "tag-history-clear", ok: true }));
+    button("forget-tags").click();
+    await flush();
+    expect(harness.sendMessage).toHaveBeenCalledWith({ kind: "tag-history-clear" });
+    expect(el("forget-tags-status").textContent).toBe("Tag history cleared.");
+  });
+
+  test("a refused clear (ok: false) says it could not", async () => {
+    await bootForget(() => ({ kind: "tag-history-clear", ok: false }));
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Couldn't clear the tag history.");
+  });
+
+  test("a rejected message says it could not", async () => {
+    await bootForget(() => {
+      throw new Error("worker asleep");
+    });
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Couldn't clear the tag history.");
+  });
+
+  test("a malformed reply says it could not", async () => {
+    await bootForget(() => "nope");
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Couldn't clear the tag history.");
+  });
+
+  test("a reply without the clear kind says it could not", async () => {
+    await bootForget(() => ({ ok: true }));
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Couldn't clear the tag history.");
+  });
+
+  test("the previous status is cleared while a later attempt is in flight", async () => {
+    let release: (v: unknown) => void = () => undefined;
+    let first = true;
+    await bootForget(() => {
+      if (first) {
+        first = false;
+        return { kind: "tag-history-clear", ok: true };
+      }
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    });
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Tag history cleared.");
+
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("");
+    release({ kind: "tag-history-clear", ok: true });
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Tag history cleared.");
+  });
+});
