@@ -26,6 +26,25 @@ export interface ClipSource {
   readonly leadImage?: string;
 }
 
+/**
+ * What an `article` clip captures: `readable` is the Readability extraction,
+ * `full` is the page's visible text, normalised and capped.
+ */
+export type CaptureShape = "readable" | "full";
+
+export function isCaptureShape(v: unknown): v is CaptureShape {
+  return v === "readable" || v === "full";
+}
+
+/**
+ * The most a full-page capture may carry, in UTF-16 units. Each unit is at most
+ * three UTF-8 bytes (a surrogate pair is two units for four bytes), so 200,000
+ * is at most ~600 KB; `normaliseFullPageText` strips control characters and
+ * replaces lone surrogates, so none costs a 6-byte JSON escape. The request stays under the gateway's 1 MiB limit
+ * with room for metadata — and far beyond what the store keeps.
+ */
+export const MAX_FULL_PAGE_CHARS = 200_000;
+
 export interface CaptureResult {
   readonly url: string;
   readonly canonicalUrl?: string;
@@ -49,6 +68,13 @@ export interface CaptureResult {
   readonly mode: "article" | "selection";
   readonly body: string;
   readonly readableFound: boolean;
+  /**
+   * The shape the worker REQUESTED for an `article` capture; absent on a
+   * selection. Set by the worker, never by the page (a page cannot be trusted to
+   * say what it was asked for), and never sent — `ClipPayload` is the wire shape
+   * and does not have this field.
+   */
+  readonly shape?: CaptureShape;
 }
 
 export interface Connection {

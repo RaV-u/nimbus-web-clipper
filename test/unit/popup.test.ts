@@ -13,6 +13,10 @@ const FIXTURE = `
       <button id="clip-page" type="button">Clip page</button>
       <button id="clip-selection" type="button">Clip selection</button>
     </div>
+    <fieldset id="capture-shape">
+      <label><input type="radio" name="capture-shape" value="readable" checked /> Readable</label>
+      <label><input type="radio" name="capture-shape" value="full" /> Full page</label>
+    </fieldset>
     <section id="preview" hidden>
       <h2>This is what gets sent</h2>
       <div id="preview-body"></div>
@@ -94,11 +98,11 @@ describe("clip(article)", () => {
     expect(harness.executeScript).toHaveBeenNthCalledWith(2, {
       target: { tabId: 1 },
       func: expect.any(Function),
-      args: ["article"],
+      args: ["article", "readable"],
     });
     expect(harness.sendMessage).toHaveBeenCalledWith({
       kind: "clip",
-      capture: ARTICLE_CAPTURE,
+      capture: { ...ARTICLE_CAPTURE, shape: "readable" },
       tags: [],
     });
   });
@@ -124,7 +128,7 @@ describe("clip(article)", () => {
     await vi.waitFor(() => expect(statusText()).toBe("Saved to Nimbus."));
     expect(harness.sendMessage).toHaveBeenCalledWith({
       kind: "clip",
-      capture: ARTICLE_CAPTURE,
+      capture: { ...ARTICLE_CAPTURE, shape: "readable" },
       tags: ["research", "work"],
     });
   });
@@ -451,6 +455,20 @@ function stubCapture(): void {
     .mockResolvedValueOnce([{ result: ARTICLE_CAPTURE }]);
 }
 
+/**
+ * Re-boots the popup against a different page, after the shared beforeEach,
+ * and waits for the reboot's two load-time reads (the queue and the
+ * never-clip-twice lookup) so a test's queued replies are not consumed by them.
+ */
+async function rebootWith(markup: string = FIXTURE): Promise<void> {
+  const before = harness.sendMessage.mock.calls.length;
+  document.body.innerHTML = markup;
+  document.dispatchEvent(new Event("DOMContentLoaded"));
+  await vi.waitFor(() =>
+    expect(harness.sendMessage.mock.calls.length).toBeGreaterThanOrEqual(before + 2),
+  );
+}
+
 function previewSection(): HTMLElement {
   const el = document.getElementById("preview");
   if (!(el instanceof HTMLElement)) {
@@ -600,20 +618,6 @@ describe("preview before sending", () => {
 });
 
 describe("popup with partial markup", () => {
-  /**
-   * Re-boots the popup against a different page, after the shared beforeEach,
-   * and waits for the reboot's two load-time reads (the queue and the
-   * never-clip-twice lookup) so a test's queued replies are not consumed by them.
-   */
-  async function rebootWith(markup: string): Promise<void> {
-    const before = harness.sendMessage.mock.calls.length;
-    document.body.innerHTML = markup;
-    document.dispatchEvent(new Event("DOMContentLoaded"));
-    await vi.waitFor(() =>
-      expect(harness.sendMessage.mock.calls.length).toBeGreaterThanOrEqual(before + 2),
-    );
-  }
-
   // The preview is a confirmation, never a gate that can silently eat a clip:
   // a page without its UI sends straight away. No tags field means no tags,
   // and no queue section means the queue read paints nothing.
@@ -635,7 +639,7 @@ describe("popup with partial markup", () => {
     await vi.waitFor(() => expect(statusText()).toBe("Saved to Nimbus."));
     expect(harness.sendMessage).toHaveBeenCalledWith({
       kind: "clip",
-      capture: ARTICLE_CAPTURE,
+      capture: { ...ARTICLE_CAPTURE, shape: "readable" },
       tags: [],
     });
   });
@@ -800,5 +804,195 @@ describe("never-clip-twice", () => {
     await confirmPreview();
     await vi.waitFor(() => expect(statusText()).toBe("Saved to Nimbus."));
     expect(document.getElementById("clip-page")?.textContent).toBe("Update clip");
+  });
+});
+
+function radio(value: string): HTMLInputElement {
+  const el = document.querySelector(`input[name="capture-shape"][value="${value}"]`);
+  if (!(el instanceof HTMLInputElement)) {
+    throw new Error(`missing radio ${value}`);
+  }
+  return el;
+}
+
+function choose(value: string): void {
+  const el = radio(value);
+  el.checked = true;
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+describe("capture shape control", () => {
+  test("preselects the stored full page default", async () => {
+    harness.storage.set("capture-shape", "full");
+    await rebootWith();
+    await vi.waitFor(() => expect(radio("full").checked).toBe(true));
+    expect(radio("readable").checked).toBe(false);
+  });
+
+  test("defaults to Readable when nothing is stored", async () => {
+    await rebootWith(
+      FIXTURE.replace('value="readable" checked', 'value="readable"').replace(
+        'value="full"',
+        'value="full" checked',
+      ),
+    );
+    await vi.waitFor(() => expect(radio("readable").checked).toBe(true));
+    expect(radio("full").checked).toBe(false);
+  });
+
+  test("changing it persists the default immediately", async () => {
+    choose("full");
+    await vi.waitFor(() => expect(harness.storage.get("capture-shape")).toBe("full"));
+    choose("readable");
+    await vi.waitFor(() => expect(harness.storage.get("capture-shape")).toBe("readable"));
+  });
+
+  test("a failed read leaves the control on Readable", async () => {
+    harness.storageGet.mockImplementation(async (key: string) => {
+      if (key === "capture-shape") {
+        throw new Error("storage down");
+      }
+      return { [key]: harness.storage.get(key) };
+    });
+    await rebootWith(
+      FIXTURE.replace('value="readable" checked', 'value="readable"').replace(
+        'value="full"',
+        'value="full" checked',
+      ),
+    );
+    await vi.waitFor(() => expect(radio("readable").checked).toBe(true));
+    stubCapture();
+    click("clip-page");
+    await vi.waitFor(() => expect(previewSection().hidden).toBe(false));
+    expect(harness.executeScript).toHaveBeenNthCalledWith(2, {
+      target: { tabId: 1 },
+      func: expect.any(Function),
+      args: ["article", "readable"],
+    });
+  });
+
+  test("an unknown radio value is ignored", async () => {
+    const el = radio("full");
+    el.value = "bogus";
+    choose("bogus");
+    await Promise.resolve();
+    expect(harness.storage.has("capture-shape")).toBe(false);
+  });
+
+  test("an instant Clip page click with stored full captures full", async () => {
+    harness.storage.set("capture-shape", "full");
+    await rebootWith();
+    stubCapture();
+
+    click("clip-page");
+    await vi.waitFor(() => expect(previewSection().hidden).toBe(false));
+
+    expect(harness.executeScript).toHaveBeenNthCalledWith(2, {
+      target: { tabId: 1 },
+      func: expect.any(Function),
+      args: ["article", "full"],
+    });
+  });
+
+  test("a flip made before the initial read resolves survives it", async () => {
+    harness.storage.set("capture-shape", "readable");
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    harness.storageGet.mockImplementation(async (key: string) => {
+      if (key === "capture-shape") {
+        await gate;
+      }
+      return { [key]: harness.storage.get(key) };
+    });
+    try {
+      await rebootWith();
+      choose("full");
+      release();
+      await vi.waitFor(() => expect(harness.storage.get("capture-shape")).toBe("full"));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(radio("full").checked).toBe(true);
+      stubCapture();
+      click("clip-page");
+      await vi.waitFor(() => expect(previewSection().hidden).toBe(false));
+      expect(harness.executeScript).toHaveBeenNthCalledWith(2, {
+        target: { tabId: 1 },
+        func: expect.any(Function),
+        args: ["article", "full"],
+      });
+    } finally {
+      release();
+    }
+  });
+
+  test("the control is disabled while a preview is open and enabled after Cancel", async () => {
+    stubCapture();
+    click("clip-page");
+    await vi.waitFor(() => expect(previewSection().hidden).toBe(false));
+    const fieldset = document.getElementById("capture-shape");
+    expect(fieldset instanceof HTMLFieldSetElement && fieldset.disabled).toBe(true);
+
+    click("preview-cancel");
+    await vi.waitFor(() => expect(previewSection().hidden).toBe(true));
+    expect(fieldset instanceof HTMLFieldSetElement && fieldset.disabled).toBe(false);
+  });
+
+  test("Send re-enables the control too", async () => {
+    stubCapture();
+    click("clip-page");
+    await vi.waitFor(() => expect(previewSection().hidden).toBe(false));
+    harness.sendMessage.mockResolvedValueOnce({
+      kind: "clip",
+      ok: true,
+      status: "created",
+      bookmarked: false,
+    });
+    click("preview-confirm");
+    await vi.waitFor(() => expect(statusText()).toBe("Saved to Nimbus."));
+    const fieldset = document.getElementById("capture-shape");
+    expect(fieldset instanceof HTMLFieldSetElement && fieldset.disabled).toBe(false);
+  });
+
+  test("the popup preview's Mode row names the full page shape", async () => {
+    choose("full");
+    stubCapture();
+    click("clip-page");
+    await vi.waitFor(() => expect(previewSection().hidden).toBe(false));
+    expect(previewSection().textContent).toContain("article (full page)");
+  });
+
+  test("Clip selection ignores the shape", async () => {
+    choose("full");
+    harness.executeScript
+      .mockResolvedValueOnce([{ result: undefined }])
+      .mockResolvedValueOnce([{ result: { ...ARTICLE_CAPTURE, mode: "selection", body: "x" } }]);
+    click("clip-selection");
+    await vi.waitFor(() => expect(previewSection().hidden).toBe(false));
+    expect(harness.executeScript).toHaveBeenNthCalledWith(2, {
+      target: { tabId: 1 },
+      func: expect.any(Function),
+      args: ["selection"],
+    });
+    expect(previewSection().textContent).not.toContain("full page");
+  });
+
+  test("markup without the control still clips, readable", async () => {
+    document.body.innerHTML = `<button id="clip-page" type="button">Clip</button><output id="status"></output>`;
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    stubCapture();
+    harness.sendMessage.mockResolvedValue({
+      kind: "clip",
+      ok: true,
+      status: "created",
+      bookmarked: false,
+    });
+    click("clip-page");
+    await vi.waitFor(() => expect(statusText()).toBe("Saved to Nimbus."));
+    expect(harness.executeScript).toHaveBeenNthCalledWith(2, {
+      target: { tabId: 1 },
+      func: expect.any(Function),
+      args: ["article", "readable"],
+    });
   });
 });

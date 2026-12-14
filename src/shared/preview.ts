@@ -6,7 +6,12 @@
 import type { CanonicalRejection } from "./canonical.ts";
 import type { ClipPayload } from "./clip.ts";
 import { joinPassages } from "./passage.ts";
-import type { ClipSource, FetchTarget } from "./types.ts";
+import {
+  type CaptureShape,
+  type ClipSource,
+  type FetchTarget,
+  MAX_FULL_PAGE_CHARS,
+} from "./types.ts";
 
 /** How much body text the preview shows. The FULL body is still what is sent. */
 export const EXCERPT_CHARS = 300;
@@ -55,6 +60,32 @@ const CANONICAL_NOTICE: Record<CanonicalRejection, string> = {
   "bad-scheme":
     "This page's canonical address wasn't a web address; Nimbus used the address above.",
 };
+
+/**
+ * The Mode row's value: the wire mode, plus the shape for an article when the
+ * caller knows it. The shape is not on the wire — a full-page clip is still
+ * `mode: "article"` — so this row is the only place the user sees which one
+ * they are about to send.
+ */
+function modeValue(mode: ClipPayload["mode"], shape: CaptureShape | undefined): string {
+  if (mode !== "article" || shape === undefined) {
+    return mode;
+  }
+  return shape === "full" ? "article (full page)" : "article (readable)";
+}
+
+/** Locale-pinned, so what a test asserts is what every reader sees. */
+const CUT_NOTICE = `The page's text was cut at ${MAX_FULL_PAGE_CHARS.toLocaleString("en-US")} characters.`;
+
+/**
+ * A full-page body that hit `MAX_FULL_PAGE_CHARS`. A capped body is the cap (or
+ * the cap plus one, keeping a surrogate pair whole) followed by "…", so it is
+ * always longer than the cap; an uncapped body never is — even one that ends in
+ * a literal "…".
+ */
+function wasCut(body: string, shape: CaptureShape | undefined): boolean {
+  return shape === "full" && body.length > MAX_FULL_PAGE_CHARS && body.endsWith("…");
+}
 
 /**
  * The `source` rows, one per field the gateway will receive.
@@ -115,6 +146,7 @@ function sourceFields(source: ClipSource | undefined): PreviewField[] {
 export function buildClipPreview(
   payload: ClipPayload,
   canonicalRejected?: CanonicalRejection,
+  shape?: CaptureShape,
 ): ClipPreview {
   // Built as ONE literal rather than a sequence of pushes, because every comment
   // below is about POSITION — "directly beneath URL", "after Tags" — and row order
@@ -135,7 +167,8 @@ export function buildClipPreview(
     ...(canonicalRejected !== undefined && payload.canonicalUrl === undefined
       ? [{ label: "Note", value: CANONICAL_NOTICE[canonicalRejected] }]
       : []),
-    { label: "Mode", value: payload.mode },
+    { label: "Mode", value: modeValue(payload.mode, shape) },
+    ...(wasCut(payload.body, shape) ? [{ label: "Cut", value: CUT_NOTICE }] : []),
     // The word "none", not an empty string: a blank cell reads as a rendering bug,
     // and the same reasoning already governs the shortcuts readout's "Not set".
     { label: "Tags", value: payload.tags.length === 0 ? "none" : payload.tags.join(", ") },
