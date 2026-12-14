@@ -50,6 +50,8 @@ import {
 } from "./deploy/deploy-section.ts";
 import { FINDINGS_CSS } from "./findings/findings-css.ts";
 import { headerFrom, laneInputsFrom } from "./header-state.ts";
+import { INCIDENT_CSS } from "./incident/incident-css.ts";
+import { mountIncidentSection, unmountIncidentSection } from "./incident/incident-section.ts";
 import {
   type LaneContext,
   laneCanRun,
@@ -314,6 +316,7 @@ const STYLES = `
 ${FINDINGS_CSS}
 ${DEPLOY_CSS}
 ${PREREVIEW_CSS}
+${INCIDENT_CSS}
 ${ASK_CSS}
 `;
 
@@ -509,9 +512,10 @@ function createPanel(
 } {
   let header: HeaderState = { kind: "loading" };
   /**
-   * The body is FOUR permanent hosts, appended once here and never moved:
+   * The body is FIVE permanent hosts, appended once here and never moved:
    * `shellHost` (the header and lanes — the only one `paint()` rebuilds),
-   * `deployHost`, `prereviewHost` (N8.1) and `askHost` (Phase 1.1). A repaint replaces the shell's
+   * `deployHost`, `prereviewHost` (N8.1), `incidentHost` (N8.2) and `askHost`
+   * (Phase 1.1). A repaint replaces the shell's
    * children and nothing else, so the deploy section and the ask section stay
    * connected — a half-typed question keeps its value, focus and IME
    * composition through every lane poll.
@@ -522,14 +526,16 @@ function createPanel(
    * fills it (`.nimbus-deploy-section`, deploy-section.ts), so its title and
    * insets live beside its own CSS rather than here. Off a deploy surface it is
    * emptied with `unmountDeploySection`, never removed. `prereviewHost` is
-   * the same arrangement for prereview-section.ts, on pull-request pages only.
+   * the same arrangement for prereview-section.ts, on pull-request pages only,
+   * and `incidentHost` for incident-section.ts, on incident pages only.
    */
   const shellHost = document.createElement("div");
   shellHost.className = "nimbus-related__shell";
   const deployHost = document.createElement("div");
   const prereviewHost = document.createElement("div");
+  const incidentHost = document.createElement("div");
   const askHost = document.createElement("div");
-  body.append(shellHost, deployHost, prereviewHost, askHost);
+  body.append(shellHost, deployHost, prereviewHost, incidentHost, askHost);
   /**
    * The page this panel describes, captured ONCE at mount.
    *
@@ -1372,7 +1378,8 @@ function createPanel(
   /** `paint`'s last step: the deploy-readiness section, mounted into the
    *  panel's one permanent `deployHost` on a surface it belongs on, and
    *  unmounted from it anywhere else (see that element's doc comment). `shown`
-   *  is the header this repaint rendered, read for the item id it names.
+   *  is the header this repaint rendered, read for the page's branch: only a
+   *  `resolved` header carries one (`item.branch`) — a chosen candidate does not.
    *  Extracted to bring `paint` under the cognitive-complexity gate (Sonar
    *  `S3776`). */
   function syncDeploySection(shown: HeaderState): void {
@@ -1387,14 +1394,14 @@ function createPanel(
       pinnedRecognition.origin !== undefined &&
       deployBelongsOnSurface(pinnedRecognition.kind)
     ) {
-      const itemId = shownItemId(shown);
+      const targetRef = shown.kind === "resolved" ? shown.item.branch : undefined;
       mountDeploySection(
         deployHost,
         {
           product: pinnedRecognition.product,
           origin: pinnedRecognition.origin,
           scope: pinnedRecognition.scope,
-          ...(itemId === undefined ? {} : { itemId }),
+          ...(targetRef === undefined ? {} : { targetRef }),
         },
         sendToWorker,
       );
@@ -1428,6 +1435,31 @@ function createPanel(
       return;
     }
     unmountPrereviewSection(prereviewHost);
+  }
+
+  /** `paint`'s incident-record step (N8.2), the pre-review step's twin: mounted
+   *  on an incident page, unmounted anywhere else, keyed by origin/product/ref. */
+  function syncIncidentSection(shown: HeaderState): void {
+    if (
+      pinnedRecognition?.ok === true &&
+      pinnedRecognition.origin !== undefined &&
+      pinnedRecognition.kind === "incident"
+    ) {
+      const itemId = shownItemId(shown);
+      mountIncidentSection(
+        incidentHost,
+        {
+          origin: pinnedRecognition.origin,
+          product: pinnedRecognition.product,
+          ref: pinnedRecognition.ref,
+          pageUrl: pinnedUrl,
+          ...(itemId === undefined ? {} : { itemId }),
+        },
+        sendToWorker,
+      );
+      return;
+    }
+    unmountIncidentSection(incidentHost);
   }
 
   function paint(): void {
@@ -1521,6 +1553,7 @@ function createPanel(
     attachLaneToggles();
     syncDeploySection(shown);
     syncPrereviewSection(shown);
+    syncIncidentSection(shown);
     restoreFocus();
   }
 

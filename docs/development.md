@@ -683,8 +683,9 @@ preflight computation over a real index.
 Prereq: paired, gateway running, page access granted on a repo you have bound
 or want to bind. The verdict's route (`preflight/deploy`) is on the gateway's
 public read-only table — no scope, no re-pairing, no `nimbus clip scopes`.
-`items/{id}` was too until gateway v10.0.0; on a newer gateway its 401 means the
-section names the branch it fell back to, or says CI was not checked. Step 3's
+The page's branch rides on the resolve answer the panel already has
+(`item.branch`, gateway v10.13.0+, under `resolve`); without it the section names
+the branch it fell back to, or says CI was not checked. Step 3's
 seeding is the exception: `services/resolve` is
 a bearer read under the `resolve` scope, so a browser paired before scopes
 existed gets the pasteable `nimbus clip scopes` line there, and the bind form
@@ -718,12 +719,13 @@ keeps its guess until the owner grants it.
    gateway too old to have it, falls back to the guess exactly as before — this
    route's absence changes nothing visible.
 4. **(human — needs a real gateway with a real repo indexed.)** Confirm the
-   `target_ref` ladder against a live checkout: open a PR on a gateway at
-   v10.0.0 or later and confirm the section does not claim to have checked it —
-   it names the binding's `defaultBranch`, or says CI was not checked. Forge PR
-   items carry no `metadata.branch` today, and that route now refuses this
-   client's tokenless read. The mock's `GET /v1/items/{id}` fixture answers both
-   as if neither were true, so only a real gateway can show this.
+   `target_ref` ladder against a live checkout: on a gateway at v10.13.0 or
+   later, open a PR or build page whose indexed item carries a branch and
+   confirm the verdict checked that branch (no "doesn't know this page's branch"
+   caveat); then one whose item has none (or a gateway older than v10.13.0) and
+   confirm the section names the binding's `defaultBranch`, or says CI was not
+   checked. The mock's resolve fixture carries `item.branch` whether or not a real
+   index would, so only a real gateway can show which items have one.
 5. <!-- e2e:deploy-risk --> <!-- e2e:deploy-risk-escalated --> (C11.1) On a
    gateway whose preflight answer carries the advisory `risk` block — there is
    no version floor; the block's presence is the signal, and an answer without
@@ -778,6 +780,50 @@ presence is the capability signal.
    Confirm the real 403 body produces the hint and command of step 2; run the
    command, close and reopen the panel, and confirm the brief appears without
    re-pairing.
+
+## Manual verification — Incident records (N8.2)
+
+**Steps 1–4 run on every PR** (`test/e2e/incident-record.e2e.ts`). What they
+cannot prove is a real `GET /v1/incidents` answer — the mock returns exactly the
+status and body a scenario hands it, never a record assembled over a real index.
+
+Prereq: paired, page access granted on your PagerDuty host. The route is a
+bearer-authed read under its own `incidents` scope — not `data` — so a browser
+paired before that scope existed gets the grant hint in step 2 until the owner
+runs `nimbus clip scopes`. There is no version floor: the route's presence is
+the capability signal.
+
+1. <!-- e2e:incident-record --> On a PagerDuty incident the index holds, open
+   the panel. A section headed **Incident record** appears on incident pages
+   only: the incident's headline, status and service, what changed before it
+   (deployment, pull request and CI run as links), incidents open at the same
+   time, earlier incidents on the service, and any gaps the gateway reported.
+2. <!-- e2e:incident-scope-hint --> [With a device label `scopeCommand`
+   vouches for; a label it refuses gets the generic guidance instead of a
+   command.] On a browser without the `incidents` grant, the section reads
+   "The incident record needs a separate grant.", with **How to grant it**
+   disclosing the pasteable `nimbus clip scopes … incidents` command and a
+   **Don't show this again** button. Pressing it hides the section, and closing
+   and reopening the panel keeps it hidden.
+3. <!-- e2e:incident-old-gateway --> Against a gateway without the route (a
+   plain 404), the panel shows no Incident record section at all — no heading,
+   no error line.
+4. <!-- e2e:incident-data-gate --> Against a gateway older than the `incidents`
+   scope, which refuses with `required: "data"`, the panel stays silent: no
+   section and no prompt to grant `data`.
+5. **(human — needs a real gateway with a PagerDuty incident indexed and the
+   `incidents` grant.)** Add the grant with
+   `nimbus clip scopes <label> --set clip,briefs,incidents` (keep the scopes the
+   device already has), open a real incident and confirm the record renders as
+   in step 1 — the proof the real payload passes the client's guard, which the
+   e2e only proves against the mock's fixture.
+6. **(human — needs a real gateway paired without the `incidents` grant.)**
+   Confirm the real 403 body produces the hint and command of step 2; run the
+   command, close and reopen the panel, and confirm the record appears without
+   re-pairing.
+7. **(human — needs a real gateway older than the `incidents` scope.)** Open an
+   incident page and confirm the panel shows nothing for the section and never
+   suggests granting `data`.
 
 ## Manual verification — Delivery metrics (C10.2)
 

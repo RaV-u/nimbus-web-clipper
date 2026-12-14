@@ -40,6 +40,12 @@ import {
   laneFindingsFrom,
   synthesisFrom,
 } from "./findings-guards.ts";
+import {
+  type IncidentMissReason,
+  type IncidentView,
+  isIncidentMissReason,
+  parseIncidentView,
+} from "./incident.ts";
 import { isObject } from "./is-object.ts";
 import { isProduct } from "./origins.ts";
 import type { PanelIntent, PanelSelection } from "./panel-host.ts";
@@ -54,7 +60,7 @@ import type { QueuedClipView } from "./queue.ts";
 import { isRelatedHit } from "./related.ts";
 import { isNormalisedResourceRef } from "./resource-ref.ts";
 import { safeHttpUrl } from "./safe-url.ts";
-import { isServiceBinding, type ServiceBinding } from "./services.ts";
+import { isSendableBranch, isServiceBinding, type ServiceBinding } from "./services.ts";
 import { isNormalisedTerm } from "./term.ts";
 import {
   AGENT_ERRORS,
@@ -592,7 +598,9 @@ export type ExtensionRequest =
   | OpenDoraRequest
   | ClipLookupRequest
   | PrereviewRequest
-  | PrereviewDismissRequest;
+  | PrereviewDismissRequest
+  | IncidentRequest
+  | IncidentsHintDismissRequest;
 
 export type PairResponse =
   | { readonly kind: "pair"; readonly ok: true; readonly label: string }
@@ -936,7 +944,16 @@ function isCandidate(v: unknown): v is ResolveCandidate {
 }
 
 export function isResolvedItem(v: unknown): v is ResolvedItem {
-  return isCandidate(v) && typeof (v as { modifiedAt?: unknown })["modifiedAt"] === "number";
+  if (!isCandidate(v)) {
+    return false;
+  }
+  const item = v as { modifiedAt?: unknown; branch?: unknown };
+  // `branch` is optional, but present means sendable: `parseItem` drops any
+  // other, so one arriving here was not written by this client.
+  return (
+    typeof item["modifiedAt"] === "number" &&
+    (item["branch"] === undefined || isSendableBranch(item["branch"]))
+  );
 }
 
 /**
@@ -1447,14 +1464,15 @@ export interface DeployPreflightRequest {
    *  script — so it is guarded here like every other page-supplied value. */
   readonly scope: string;
   /**
-   * The item the panel has ALREADY resolved this page to (`shownItemId`), when
-   * it has one. This is where §4.3's first rung gets its input: the worker has
-   * no way to resolve the page itself at this point, so a request without this
-   * silently skips straight to the binding's `defaultBranch`.
+   * The page's own branch — `item.branch` on the resolve answer the panel
+   * already has (gateway v10.13.0+). This is §4.3's first rung: the worker has
+   * no way to resolve the page itself at this point, so a request without it
+   * falls to the binding's `defaultBranch`.
    *
-   * Untrusted, like `scope` — it arrives from a content script.
+   * Untrusted, like `scope` — it arrives from a content script. The guard checks
+   * only that it is a string; the handler sends it only when `isSendableBranch`
+   * (`1..MAX_BRANCH_LEN`) and otherwise falls back to the binding's default.
    */
-  readonly itemId?: string;
   readonly targetRef?: string;
 }
 
@@ -1556,15 +1574,16 @@ export function isDeployPreflightRequest(v: unknown): v is DeployPreflightReques
     return false;
   }
   const ref = v["targetRef"];
-  const itemId = v["itemId"];
   return (
     isProduct(v["product"]) &&
     typeof v["origin"] === "string" &&
     v["origin"] !== "" &&
     typeof v["scope"] === "string" &&
     v["scope"] !== "" &&
-    (ref === undefined || typeof ref === "string") &&
-    (itemId === undefined || typeof itemId === "string")
+    // Only the type is checked here: an empty or over-long ref is not a reason
+    // to refuse the request — the handler's `isSendableBranch` drops it and
+    // falls back to the binding's default branch.
+    (ref === undefined || typeof ref === "string")
   );
 }
 
@@ -1980,4 +1999,102 @@ export function isPrereviewDismissRequest(v: unknown): v is PrereviewDismissRequ
 
 export function isPrereviewDismissResponse(v: unknown): v is PrereviewDismissResponse {
   return isObject(v) && v["kind"] === "prereview-dismiss" && typeof v["ok"] === "boolean";
+}
+
+// ── The incident record on a PagerDuty incident page (N8.2) ───────────────
+
+/**
+ * Ask for the assembled incident record of the page the panel is on. Only the
+ * URL crosses: the worker re-runs `recognise` against its own configured
+ * origins and asks the gateway only for an `incident` recognition, so a
+ * content script cannot steer the request at an arbitrary URL.
+ */
+export interface IncidentRequest {
+  readonly kind: "incident";
+  readonly pageUrl: string;
+}
+
+/** The failures that carry nothing but their name. */
+const INCIDENT_OUTCOMES = [
+  "not_an_incident_page",
+  "unpaired",
+  "ambiguous",
+  "unsupported",
+  "unauthorized",
+  "rate_limited",
+  "unreachable",
+  "timeout",
+  "server_error",
+  "malformed",
+] as const;
+
+export type IncidentOutcome = (typeof INCIDENT_OUTCOMES)[number];
+
+export type IncidentResponse =
+  | { readonly kind: "incident"; readonly ok: true; readonly record: IncidentView }
+  | {
+      readonly kind: "incident";
+      readonly ok: false;
+      readonly reason: "miss";
+      readonly miss: IncidentMissReason;
+    }
+  | {
+      readonly kind: "incident";
+      readonly ok: false;
+      readonly reason: "insufficient_scope";
+      /** Whether the user dismissed the scope hint. The request is sent either
+       *  way; this only decides whether the panel renders the refusal. */
+      readonly dismissed: boolean;
+      readonly scopeGap?: ScopeGap;
+    }
+  | { readonly kind: "incident"; readonly ok: false; readonly reason: IncidentOutcome };
+
+/** Hide the incident-record scope hint from now on. */
+export interface IncidentsHintDismissRequest {
+  readonly kind: "incidents-hint-dismiss";
+}
+
+/** `ok: false` when the flag could not be saved — the hint shows again next time. */
+export type IncidentsHintDismissResponse =
+  | { readonly kind: "incidents-hint-dismiss"; readonly ok: true }
+  | { readonly kind: "incidents-hint-dismiss"; readonly ok: false };
+
+/** The same bound the pre-review request puts on a page URL. */
+const MAX_INCIDENT_URL_LEN = 8192;
+
+export function isIncidentRequest(v: unknown): v is IncidentRequest {
+  return (
+    isObject(v) &&
+    v["kind"] === "incident" &&
+    typeof v["pageUrl"] === "string" &&
+    v["pageUrl"] !== "" &&
+    v["pageUrl"].length <= MAX_INCIDENT_URL_LEN
+  );
+}
+
+/**
+ * Every arm narrowed against its closed list, and the record through the same
+ * strictness the client applied to the wire body (`parseIncidentView`).
+ */
+export function isIncidentResponse(v: unknown): v is IncidentResponse {
+  if (!isObject(v) || v["kind"] !== "incident") return false;
+  if (v["ok"] === true) return parseIncidentView(v["record"]) !== null;
+  if (v["ok"] !== false) return false;
+  const reason = v["reason"];
+  if (reason === "miss") return isIncidentMissReason(v["miss"]);
+  if (reason === "insufficient_scope") {
+    return (
+      typeof v["dismissed"] === "boolean" &&
+      (v["scopeGap"] === undefined || isScopeGap(v["scopeGap"]))
+    );
+  }
+  return typeof reason === "string" && (INCIDENT_OUTCOMES as readonly string[]).includes(reason);
+}
+
+export function isIncidentsHintDismissRequest(v: unknown): v is IncidentsHintDismissRequest {
+  return isObject(v) && v["kind"] === "incidents-hint-dismiss";
+}
+
+export function isIncidentsHintDismissResponse(v: unknown): v is IncidentsHintDismissResponse {
+  return isObject(v) && v["kind"] === "incidents-hint-dismiss" && typeof v["ok"] === "boolean";
 }

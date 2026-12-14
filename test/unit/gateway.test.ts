@@ -24,8 +24,8 @@ describe("GATEWAY_PATHS", () => {
       metricsDora: "/v1/metrics/dora",
       metricsStats: "/v1/metrics/stats",
       servicesResolve: "/v1/services/resolve",
-      items: "/v1/items",
       prereview: "/v1/prereview",
+      incidents: "/v1/incidents",
     });
   });
 

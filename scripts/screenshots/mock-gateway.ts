@@ -20,7 +20,6 @@ import {
   type FedBriefSource,
   type FedClip,
   INDEX_BRIEF_REPORT,
-  ITEM_WITH_BRANCH,
   PAIR_CONFIRM,
   PREFLIGHT_OK,
   PREFLIGHT_UNKNOWN_SERVICE,
@@ -152,7 +151,7 @@ export async function handleRequest(
   runs: BriefRuns = newBriefRuns(),
 ): Promise<Response> {
   const url = new URL(req.url);
-  scenario.onRequest?.(url.pathname);
+  scenario.onRequest?.(url.pathname, url.search);
   const delayMs = scenario.delayMs?.[url.pathname];
   if (delayMs !== undefined && delayMs > 0) {
     await wait(delayMs);
@@ -290,15 +289,17 @@ export async function handleRequest(
       scenario.stats?.[metric] ?? statsFixture(service, metric, windowMs, bucketMs),
     );
   }
-  // `GET /v1/items/{id}` (C10) — the full row `fetchItemBranch`
-  // (src/background/deploy-client.ts) reads `metadata.branch` off of. Checked
-  // AFTER `resolve`/`resolve-file`/`resolve-ids` above, which already own
-  // their own exact paths under this same `/v1/items` base — an id literally
-  // spelled "resolve" can never reach here because the exact match above
-  // already claimed it, same precedent as the `agentRuns` prefix check below
-  // being checked ahead of the generic `/v1/agents/{agent}` one.
-  if (req.method === "GET" && url.pathname.startsWith(`${GATEWAY_PATHS.items}/`)) {
-    return jsonResponse(scenario.item ?? ITEM_WITH_BRANCH);
+  // `GET /v1/incidents?url=` (N8.2). A GET, so it must be matched here, ahead
+  // of the POST-only gate that would answer it 405. Unset is a bare 404 — an
+  // older gateway without the route — so existing PagerDuty suites are
+  // unaffected.
+  if (req.method === "GET" && url.pathname === GATEWAY_PATHS.incidents) {
+    return scenario.incident === undefined
+      ? new Response(null, { status: 404 })
+      : new Response(JSON.stringify(scenario.incident.body), {
+          status: scenario.incident.status,
+          headers: { "content-type": "application/json" },
+        });
   }
   // The four egress-ledger reads. GETs, checked before the POST-only gate below.
   // `egress` is matched before its three children because none of them is a
