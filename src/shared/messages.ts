@@ -75,6 +75,7 @@ import {
   FILE_MISS_REASONS,
   type FileResolution,
   isCaptureShape,
+  isTranscriptSource,
   LANE_RULES,
   type LaneState,
   type PairError,
@@ -778,7 +779,13 @@ function isClipPreview(v: unknown): v is ClipPreview {
     v["fields"].every(isPreviewField) &&
     typeof v["excerpt"] === "string" &&
     typeof v["bodyLength"] === "number" &&
-    typeof v["truncated"] === "boolean"
+    typeof v["truncated"] === "boolean" &&
+    (v["notices"] === undefined ||
+      (Array.isArray(v["notices"]) && v["notices"].every((n) => typeof n === "string"))) &&
+    (v["keepsChars"] === undefined ||
+      (typeof v["keepsChars"] === "number" &&
+        Number.isInteger(v["keepsChars"]) &&
+        v["keepsChars"] > 0))
   );
 }
 
@@ -827,7 +834,8 @@ export function isCaptureResult(v: unknown): v is CaptureResult {
     (v["mode"] === "article" || v["mode"] === "selection") &&
     typeof v["body"] === "string" &&
     typeof v["readableFound"] === "boolean" &&
-    (v["shape"] === undefined || isCaptureShape(v["shape"]))
+    (v["shape"] === undefined || isCaptureShape(v["shape"])) &&
+    (v["transcript"] === undefined || isTranscriptSource(v["transcript"]))
   );
 }
 

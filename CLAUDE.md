@@ -9,22 +9,22 @@ zip names and the Firefox gecko id keep the old `nimbus-web-clipper` /
 `web-clipper@…` spelling **on purpose**: they are identifiers, not branding.
 
 `nimbus-web-clipper` is a Chrome + Firefox **MV3 browser extension** that clips
-web pages (readable article or selection) into the user's local-first
-[Nimbus](https://github.com/nimbus-agent/Nimbus) index, and surfaces related
-indexed items in an on-demand panel. Phases C1–C10 grew it past clipping: it
-recognises the page you are on (PR / build / issue / incident / source file /
-Confluence page / product dashboard), runs the gateway's agents against it as
-panel lanes — offering only the lanes the paired gateway publishes, whenever it
-can say what those are, and rendering each answer's typed findings, with links
-where they carry one — asks research briefs across your open tabs, reads the
-gateway's egress ledger back as an activity page, and on a PR or build page asks
-the gateway whether the change is safe to deploy, and shows that service's DORA
-metrics with their trends; on a PR page it also shows the gateway's pre-review
-brief (N8.1), and on a PagerDuty incident page the gateway's incident record
-(N8.2); from the command palette it also asks how your services are doing
-(`excellence`, N8.5). It is a **thin client**: it
-talks only to a Nimbus gateway on `127.0.0.1` over a locked HTTP contract. No
-cloud calls, no telemetry.
+web pages (readable article, full page, selection, or a video's transcript) into
+the user's local-first [Nimbus](https://github.com/nimbus-agent/Nimbus) index,
+and surfaces related indexed items in an on-demand panel. Phases C1–C10 grew it
+past clipping: it recognises the page you are on (PR / build / issue / incident
+/ source file / Confluence page / product dashboard), runs the gateway's agents
+against it as panel lanes — offering only the lanes the paired gateway
+publishes, whenever it can say what those are, and rendering each answer's typed
+findings, with links where they carry one — asks research briefs across your
+open tabs, reads the gateway's egress ledger back as an activity page, and on a
+PR or build page asks the gateway whether the change is safe to deploy, and
+shows that service's DORA metrics with their trends; on a PR page it also shows
+the gateway's pre-review brief (N8.1), and on a PagerDuty incident page the
+gateway's incident record (N8.2); from the command palette it also asks how your
+services are doing (`excellence`, N8.5). It is a **thin client**: it talks only
+to a Nimbus gateway on `127.0.0.1` over a locked HTTP contract. No cloud calls,
+no telemetry.
 
 It mirrors the `nimbus-vscode` satellite-repo template (own CI, Biome, esbuild,
 Sonar, MIT) and is the browser-side **Plan B** of the web clipper; the gateway
@@ -163,9 +163,14 @@ monorepo's git history.)
   `scripting`, `runtime`, `action`, `alarms`, `context-menus`, `commands`,
   `permissions`); the only place WebExtension APIs are touched directly
 - `src/capture/` — page capture: `capture-in-page.ts` (injected `capture.js`,
-  Mozilla Readability / full-page text / selection → `CaptureResult`) + pure
-  `fallback.ts`, `full-page.ts` (the full-page shape's normaliser and 200,000-character
-  cap) and `page-meta.ts` (the page's own author/date/site metadata), plus the injected
+  a video transcript / Mozilla Readability / full-page text / selection →
+  `CaptureResult`, async) + pure `fallback.ts`, `full-page.ts` (the full-page
+  shape's normaliser and 200,000-character cap) and `page-meta.ts` (the page's
+  own author/date/site metadata), the video transcript readers —
+  `youtube-transcript.ts` (YouTube's own transcript panel, its selectors in one
+  dated table), `html5-track.ts` (a page-declared `<track>`, switched to
+  `hidden` and back) and `transcript-text.ts` (cue cleaning and paragraphs); the
+  page loads its own captions, the extension fetches nothing — plus the injected
   result toast (`toast-in-page.ts` → `toast.js`, pure `toast-view.ts`)
 - `src/panel/` — the injected related-items + agent-lane panel (`panel-in-page.ts`
   → `panel.js`, pure `panel-view.ts`), the pure `header-state.ts` (resolve response →

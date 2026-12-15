@@ -10,6 +10,21 @@ Releases are tag-driven (`vX.Y.Z`); see [README](./README.md#releasing) and `pub
 
 ### Added
 
+- **Video transcripts.** Clipping a YouTube watch page, in either the readable
+  or the full-page shape, saves what is said in the video instead of the page's
+  comments or a bare bookmark. On any other page, a readable clip of a page that
+  has no readable article but whose video carries a captions track saves that
+  track's text; a page with an article keeps its article, and a full-page clip
+  never reads the track. The extension never downloads captions itself: it
+  presses YouTube's own *Show transcript* button, or turns the page's caption
+  track on out of sight, reads the text, and puts the page back as it was. The preview, the popup, the shortcut toast and the panel say the
+  clip is the video's transcript, and a transcript longer than the 16,384
+  characters Nimbus keeps is flagged before you send it. A video with no
+  transcript saves a bookmark, as before. Research briefs read a transcript
+  only when it is already open on the page; they never click in a tab you are
+  not looking at. Not yet: videos embedded from another site (Vimeo, Loom, a
+  YouTube embed), mobile YouTube, and choosing the language.
+
 - **Tag memory.** The popup's Tags field offers the tags you have used before as
   chips, most recent first, narrowing as you type. Click one to add it. The
   history is the last 50 tags you sent from the popup, kept only in this browser

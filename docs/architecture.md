@@ -304,8 +304,8 @@ quick-clip route (context menu / `Alt+Shift+D` hotkey). Both build the same
 gesture (popup button │ context menu │ hotkey)
       │
       ▼
-capture-in-page.ts  ──►  CaptureResult { url, canonicalUrl?, canonicalRejected?, source?, title, mode, body, readableFound, shape? }
-      │                    (Readability, full-page text, or fallback.ts bookmark; page-meta.ts for source)
+capture-in-page.ts  ──►  CaptureResult { url, canonicalUrl?, canonicalRejected?, source?, title, mode, body, readableFound, shape?, transcript? }
+      │                    (a video transcript, Readability, full-page text, or fallback.ts bookmark; page-meta.ts for source)
       ▼
 handleClip(deps)  ──►  clip.ts builds ClipPayload  ──►  postClip → gateway POST /v1/clips
       │
@@ -374,7 +374,7 @@ text. It exists for the pages Readability keeps the wrong block of or nothing fr
   surrogate pair (it keeps the pair whole, one unit over), and a capped body ends
   with `…`; so a capped body is always longer than the cap and an uncapped one
   never is, which is how the preview's "Cut" row tells them apart.
-- **The worker sets the shape, not the page.** `runCapture(tabId, mode, shape)`
+- **The worker sets the shape, not the page.** `runCapture(tabId, mode, shape, opts?)`
   attaches the shape it *requested* to an `article` result and omits it on
   `selection`. There is one `isCaptureResult` (`src/shared/messages.ts`), imported
   by `src/browser/scripting.ts`; it accepts `shape` absent or a valid value.
@@ -387,9 +387,10 @@ text. It exists for the pages Readability keeps the wrong block of or nothing fr
   read): the popup's "Clip page" (its Readable / Full page control writes the
   default), `quickClip(…, "article")` — shortcut, context menu and palette — and
   the panel's "Save a copy" / "Update this copy". **Never** the pref: `selection`
-  clips, research briefs and the panel's Ask (`briefDeps.capture` is always
-  `readable`) — a brief source is research text, and the toggle is about what a
-  *clip* stores. The preview's Mode row reads `article (full page)` /
+  clips, research briefs and the panel's Ask (`briefDeps.capture` and
+  `panelBriefDeps.capture` are always `readable`) — a brief source is research
+  text, and the toggle is about what a *clip* stores. The preview's Mode row reads
+  `article (full page)` /
   `article (readable)`, and the quick-clip toast adds "(full page)" to a created or
   updated result.
 
@@ -440,6 +441,134 @@ most recent first, capped at 50; at most 8 are offered.
 - **Why not tags from related items.** `POST /v1/clips/related` returns no tags
   and no other route the client may call exposes an item's, so that half waits for
   the gateway ([ROADMAP](../ROADMAP.md)).
+
+### Video transcripts
+
+A page clip of a video page saves what is said in the video. Client only: the
+gateway sees an ordinary `article` clip. The readers are
+[`youtube-transcript.ts`](../src/capture/youtube-transcript.ts) (YouTube's own
+transcript panel), [`html5-track.ts`](../src/capture/html5-track.ts) (a page's
+`<track>` captions) and [`transcript-text.ts`](../src/capture/transcript-text.ts)
+(cue cleaning and paragraphs), all bundled into `capture.js`.
+
+- **The page loads its own captions (owner's rule).** The extension never fetches
+  a caption file: no `fetch`, no XHR, no `<track src>` it invents, so the loopback
+  gateway stays its only network destination. It asks the page to load what the
+  page already offers: it switches a page-declared caption track from `disabled`
+  to `hidden` (the browser then loads the track's file, as if the user had picked
+  it in the player), or it clicks YouTube's own *Show transcript* button (YouTube's
+  code then loads the transcript, as for the user's click). The page is left as it
+  was found, on every exit: the track's `mode` is put back (unless the user
+  changed it during the wait: their choice stands), a panel this capture opened
+  is closed, a description it expanded is collapsed.
+- **Detection order, `article` mode only.** (1) Before the shape branch, a desktop
+  YouTube watch page (`www.youtube.com`, path `/watch`) tries the transcript in
+  **either** shape, and without one is the **bookmark**: a watch page's own text
+  (comments, recommendations) is never what the user means. (2) After Readability,
+  readable shape only: when Readability's text is empty and the page has a main
+  video with a usable track, the track; none → today's bookmark. An article with a
+  video in it keeps its article, and the full-page shape on any other page is
+  unchanged. The main video is the largest laid-out `<video>` (area > 0) with a
+  usable track (`kind` captions or subtitles, absent `kind` counting as subtitles,
+  non-empty `src`), ties to document order; its track is the first whose `srclang`
+  primary subtag matches a non-empty `<html lang>`, else the `default` one, else
+  the first, and only that one is tried.
+- **YouTube reads only an open panel's new segments.** YouTube keeps a closed
+  transcript panel, with the previous video's segments, in the DOM, so the panel
+  is open only when its `visibility` is `ENGAGEMENT_PANEL_VISIBILITY_EXPANDED`, and
+  after the click only segments not present before it count. The wait watches the
+  panel with a `MutationObserver` (a background tab's timers are throttled, so no
+  timer poll), and the panel's parent too, so a panel YouTube swaps for a new
+  element is followed rather than waited out; it reads once the segment count has
+  held for 300 ms. A panel that closes, or empties, mid-wait starts that settle
+  over, so a replacement batch gets its own 300 ms; the 5 s deadline stands. The selectors are YouTube's, not a contract: they live in one
+  table, `YT_SELECTORS`, with the date they were checked.
+- **A re-clip of the same video is not stale.** Our own restore closes the panel,
+  and YouTube keeps the closed panel's segment elements, so reopening it for the
+  same video may show only elements that were there before the click. The
+  isolated world's global remembers this document's last successful read — the
+  video id (`v`) and a fingerprint of the segment texts (the first three and the
+  count) — and the reader accepts the reopened panel's segments at once when the
+  address bar's `v` and the texts match. Any other video's segments are still
+  stale, as is a panel whose texts differ. The same memory guards a panel that
+  is **already open** at the capture: when the address bar's `v` is not the
+  remembered video's and the open panel's texts match the remembered
+  fingerprint, those segments are the previous video's, so they are not read —
+  an interactive capture clicks and waits for new segments as it would for a
+  closed panel (and leaves the panel open, as it found it), a non-interactive
+  one reads nothing.
+- **A watch page's head can describe the previous video.** YouTube need not
+  refresh `<link rel=canonical>` or `og:url` on an in-app navigation. When either
+  names another `v` than the address bar's, the capture drops the canonical (the
+  clip is filed under the address bar) and the video-specific page meta (author,
+  date, lead image, the bookmark's description), keeping only the site name and
+  language. Both the first page read and the re-read after a wait apply it.
+- **Interactive or not.** `__nimbusCapture(mode, shape, opts)` takes
+  `{ interactive }` (default `true`). **Only research briefs pass `false`**: a
+  brief reads up to 20 tabs the user is not looking at, so it never clicks,
+  switches a track or waits. It reads a transcript panel that is already open and
+  a track already `showing` or `hidden` and fully loaded (`readyState` 2): one
+  still loading holds only the cues parsed so far, and a partial transcript must
+  not pass for the whole. The panel's *Ask about this
+  page* is interactive (`panelBriefDeps.capture` overrides `briefDeps.capture`):
+  the user asked from the tab they are viewing.
+- **Capture is asynchronous.** `__nimbusCapture` returns a promise, which
+  `chrome.scripting.executeScript` resolves in Chrome and Firefox MV3. A video
+  page can take up to 5 s per attempt; the popup keeps its clip buttons disabled
+  from the click until the capture (and, with no preview, the send) settles.
+- **One interactive article capture per shape at a time per page.** The
+  in-flight runs live on the isolated world's global (it outlives each
+  re-injection of `capture.js`), in a `Map` keyed by shape: `readable` (an absent
+  shape counts as readable) or `full`, and `watch` on a YouTube watch page, where
+  both shapes take the same transcript path and share one run. An `article` call
+  that arrives during a run with its key gets **that run's result**: a second run
+  would find the first one's opened panel or switched track and "restore" the
+  wrong state. A call in the other shape off a watch page runs on its own, so it
+  never gets a result made in a shape it did not ask for (the panel's *Ask*,
+  readable, beside its *Save*, full page). Only an interactive `article` call
+  uses the slot. A non-interactive one (a research brief) neither joins nor sets
+  it: it only reads, so it cannot disturb a run, and joining one would make it
+  wait out that run's click. A `selection` never waits, never touches the page
+  and never coalesces; `runCapture` refuses a result whose `mode` differs from
+  the one it asked for. A run clears only its own entry when it settles; a
+  non-`Map` value left by an older build is replaced.
+- **The address after the wait.** The capture re-reads `location.href` after
+  every wait. If it moved (a YouTube SPA navigation to the next video), the
+  attempt is dropped and the result is the **new** page's bookmark, so
+  `captureTab`'s `url-changed` check refuses it for the panel's pinned page and
+  nothing is filed under the old address. The comparison ignores the fragment —
+  a `#t=` rewrite is not navigation — and the returned `url` is still exact.
+- **The clip.** `mode: "article"`, `readableFound: true`, the page's own
+  `document.title`, `source` from the page meta. The body joins segments or cues
+  with spaces, breaking a paragraph after a `.`, `?` or `!` once it reaches 600
+  characters and unconditionally at 1,200 (unpunctuated auto-captions), then goes
+  through the full-page normaliser and the 200,000-character `MAX_FULL_PAGE_CHARS`
+  cap. Cue markup (`<v Speaker>`, `<c.x>`, inline timestamps) is stripped and
+  entities decoded through a detached `DOMParser` document, never rendered.
+- **`transcript` never travels.** `CaptureResult.transcript` is
+  `"youtube" | "track"`; `isCaptureResult` accepts only those, `runCapture` drops
+  it from a selection, and `buildClipPayload` never copies it. It exists so the
+  preview ("This is the video's transcript.", the mode row `article
+  (transcript)`), the popup, the shortcut toast and the panel's Save line can say
+  what was saved, from one wording module,
+  [`transcript-wording.ts`](../src/shared/transcript-wording.ts).
+- **Stated bounds.** The gateway keeps the first **16,384** characters of a web
+  clip (`BODY_MAX_PROSE` upstream); the preview says so over that length.
+  Players in another site's iframe (Vimeo, Loom, a YouTube embed), mobile YouTube
+  (`m.youtube.com`, `ytm-*` markup) and choosing the language are not covered. A
+  YouTube markup change silently falls back to the bookmark until the table is
+  updated. A video with transcripts disabled, or captions only in the player,
+  gets no transcript; a cross-origin caption file served without CORS cannot be
+  read — the track is in ERROR (`readyState` 3), which re-hiding it does not
+  retry, so the capture treats it as settled and saves the bookmark at once
+  rather than waiting out the 5 s. A transcript panel the user opened and closed by hand before any clip of
+  that video in this document holds segments nothing remembers, so they stay
+  stale: the clip waits out the 5 s and saves the bookmark. The converse: a
+  panel opened by hand on one video, never clipped, and still open after an
+  in-app navigation to the next holds segments nothing can tie to their video,
+  so the first clip there may save them as the new video's transcript. Closing the popup
+  during the wait drops that clip, as closing it
+  mid-capture always has; the page-side restore still runs.
 
 ## Showing what leaves (Phase 1.3 / C4.2)
 
@@ -3141,7 +3270,10 @@ tab is still on the panel's pinned URL (`url-changed`); the pick carries that UR
 too, so `resolvePick` drops the tab if it moves while the run starts.
 `brief-panel-latest` reads back the newest running-or-done panel run for the
 page, and is bound to the sender tab's current URL the same way — a content
-script reads back only its own page's answer.
+script reads back only its own page's answer. Its capture is **interactive**,
+unlike a brief's (the palette's row included, which opens the brief page): the
+user asked from the tab they are viewing, so a video's transcript may be opened
+for the answer and closed again (see "Video transcripts").
 
 **Panel runs are never broadcast.** `panelBriefDeps` stamps every write
 `surface: "panel"`, and its `onState` only starts the poll loop. The tick reads
