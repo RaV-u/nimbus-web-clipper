@@ -1,5 +1,18 @@
 // src/capture/full-page.ts
 import { MAX_FULL_PAGE_CHARS } from "../shared/types.ts";
+import { composedRawText, findJoints } from "./composed-text.ts";
+import {
+  bodyOf,
+  composedParent,
+  defaultViewOf,
+  innerTextOf,
+  isOwnHost,
+  isRendered,
+  isSlot,
+  styleOf,
+} from "./dom-read.ts";
+
+export { isRendered } from "./dom-read.ts";
 
 /**
  * `innerText` made ready to send: C0 control characters (bar tab, newline and
@@ -58,46 +71,60 @@ export function isThin(text: string): boolean {
   return text.replace(/\s+/g, " ").trim().length < THIN_CHARS;
 }
 
-/**
- * A hidden element has no layout box, so innerText degrades to textContent.
- * `checkVisibility({ visibilityProperty: true })` when the browser has it; else
- * the element and each ancestor up to <html> must be neither `display: none` nor
- * `visibility: hidden`.
- */
-export function isRendered(doc: Document, el: HTMLElement): boolean {
-  if (typeof el.checkVisibility === "function") {
-    return el.checkVisibility({ visibilityProperty: true });
-  }
-  const view = doc.defaultView;
+/** Whether the element or a composed ancestor has computed `display: none`. */
+function displayNone(doc: Document, el: Element): boolean {
+  const view = defaultViewOf(doc);
   if (view === null) {
-    return true;
+    return false;
   }
-  for (let node: Element | null = el; node !== null; node = node.parentElement) {
-    const style = view.getComputedStyle(node);
-    if (style.display === "none" || style.visibility === "hidden") {
-      return false;
+  for (let node: Element | null = el; node !== null; node = composedParent(node)) {
+    if (view.getComputedStyle(node).display === "none") {
+      return true;
     }
   }
-  return true;
+  return false;
 }
 
 /**
- * An element's visible text, normalised and capped. `""` when it is not rendered
- * or `innerText` is not a string (jsdom has none) — the HTML standard makes
- * `innerText` return `textContent` for an unrendered element, scripts and styles
- * included, which is not "visible text" and must not leak.
+ * Whether a joint is rendered. A slot or a `display: contents` element has no
+ * box, so `checkVisibility()` is `false` while what it places renders: only
+ * `display: none` on it or a composed ancestor hides it. Any other joint has a
+ * box, and `isRendered` is the answer.
+ */
+function jointRendered(doc: Document, el: Element): boolean {
+  const boxless = isSlot(el) || styleOf(el, doc)?.display === "contents";
+  return boxless ? !displayNone(doc, el) : isRendered(doc, el);
+}
+
+/**
+ * An element's visible text, normalised and capped. `""` for one of the
+ * extension's own hosts, and when it is not rendered or `innerText` is not a
+ * string (jsdom has none) — the HTML standard makes `innerText` return
+ * `textContent` for an unrendered element, scripts and styles included, which is
+ * not "visible text" and must not leak.
+ *
+ * With no joint at the element (no shadow host, slot or own host in or under
+ * it: every page without web components) that is its `innerText`, as it always
+ * was. Otherwise the rendered text is assembled through the open shadow roots
+ * (`composed-text.ts`).
  */
 export function readVisibleText(el: HTMLElement, doc: Document): string {
+  if (isOwnHost(el)) {
+    return "";
+  }
+  const joints = findJoints(el);
+  if (joints.has(el)) {
+    return jointRendered(doc, el) ? normaliseFullPageText(composedRawText(el, joints, doc)) : "";
+  }
   if (!isRendered(doc, el)) {
     return "";
   }
-  // biome-ignore lint/performance/useDomNodeTextContent: innerText is the point — it is layout-aware (skips hidden nodes, scripts, styles; keeps block line breaks), which textContent is not.
-  const raw: unknown = el.innerText;
+  const raw = innerTextOf(el);
   return typeof raw === "string" ? normaliseFullPageText(raw) : "";
 }
 
 /** The page's visible text. `""` when there is no body (XML, SVG, frameset). */
 export function readFullPageText(doc: Document): string {
-  const body = doc.body as HTMLElement | null;
+  const body = bodyOf(doc);
   return body === null ? "" : readVisibleText(body, doc);
 }

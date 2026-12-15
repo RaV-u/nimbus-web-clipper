@@ -90,7 +90,7 @@ describe("waitForSettle", () => {
     const s = track(document);
     await vi.advanceTimersByTimeAsync(400);
     const host = document.createElement("div");
-    host.id = "nimbus-panel-host";
+    host.id = "nimbus-related-host";
     document.body.appendChild(host);
     await vi.advanceTimersByTimeAsync(100);
     expect(s.done()).toBe(true);
@@ -111,6 +111,20 @@ describe("waitForSettle", () => {
     const s = track(document);
     await vi.advanceTimersByTimeAsync(400);
     form.appendChild(document.createElement("span"));
+    await vi.advanceTimersByTimeAsync(499);
+    expect(s.done()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.done()).toBe(true);
+  });
+
+  test("mutations inside a page element whose id merely starts nimbus- count", async () => {
+    const notes = document.createElement("div");
+    notes.id = "nimbus-notes";
+    document.body.appendChild(notes);
+    await vi.advanceTimersByTimeAsync(0);
+    const s = track(document);
+    await vi.advanceTimersByTimeAsync(400);
+    notes.appendChild(document.createElement("span"));
     await vi.advanceTimersByTimeAsync(499);
     expect(s.done()).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
@@ -143,6 +157,126 @@ describe("waitForSettle", () => {
     }
     expect(s.done()).toBe(true);
     expect(disconnect).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("waitForSettle inside open shadow roots", () => {
+  /** A custom element with an open shadow root holding a <p>, appended to `parent`. */
+  function addHost(tag: string, parent: Node = document.body, id?: string): ShadowRoot {
+    const el = document.createElement(tag);
+    if (id !== undefined) el.id = id;
+    const root = el.attachShadow({ mode: "open" });
+    root.append(document.createElement("p"));
+    parent.appendChild(el);
+    return root;
+  }
+
+  /** The targets `observe` was called with, from here on. */
+  function observedTargets(): Node[] {
+    const targets: Node[] = [];
+    const real = MutationObserver.prototype.observe;
+    vi.spyOn(MutationObserver.prototype, "observe").mockImplementation(function (
+      this: MutationObserver,
+      target: Node,
+      options?: MutationObserverInit,
+    ) {
+      targets.push(target);
+      real.call(this, target, options);
+    });
+    return targets;
+  }
+
+  test("a mutation inside a root present at the start postpones settling", async () => {
+    const root = addHost("x-app");
+    await vi.advanceTimersByTimeAsync(0);
+    const s = track(document);
+    await vi.advanceTimersByTimeAsync(400);
+    root.append(document.createElement("table"));
+    await vi.advanceTimersByTimeAsync(499);
+    expect(s.done()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.done()).toBe(true);
+  });
+
+  test("a characterData edit inside a root postpones settling", async () => {
+    const root = addHost("x-app");
+    const text = document.createTextNode("loading");
+    root.append(text);
+    await vi.advanceTimersByTimeAsync(0);
+    const s = track(document);
+    await vi.advanceTimersByTimeAsync(400);
+    text.data = "loaded";
+    await vi.advanceTimersByTimeAsync(499);
+    expect(s.done()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.done()).toBe(true);
+  });
+
+  test("a host added during the wait: its root's later mutation postpones settling", async () => {
+    const s = track(document);
+    await vi.advanceTimersByTimeAsync(400);
+    const root = addHost("x-late");
+    await vi.advanceTimersByTimeAsync(400);
+    root.append(document.createElement("div"));
+    await vi.advanceTimersByTimeAsync(499);
+    expect(s.done()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.done()).toBe(true);
+  });
+
+  test("a light card slotted into a shell's root: the card's own root is watched", async () => {
+    const shell = document.createElement("x-shell");
+    shell.attachShadow({ mode: "open" }).append(document.createElement("slot"));
+    const cardRoot = addHost("x-card", shell);
+    document.body.append(shell);
+    await vi.advanceTimersByTimeAsync(0);
+    const s = track(document);
+    await vi.advanceTimersByTimeAsync(400);
+    cardRoot.append(document.createElement("div"));
+    await vi.advanceTimersByTimeAsync(499);
+    expect(s.done()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.done()).toBe(true);
+  });
+
+  test("an own host's root is never observed, and its mutations do not count", async () => {
+    const targets = observedTargets();
+    const root = addHost("div", document.body, "nimbus-palette-host");
+    await vi.advanceTimersByTimeAsync(0);
+    const s = track(document);
+    await vi.advanceTimersByTimeAsync(400);
+    root.append(document.createElement("div"));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(s.done()).toBe(true);
+    expect(targets).not.toContain(root);
+  });
+
+  test("an own host added during the wait is not walked", async () => {
+    const targets = observedTargets();
+    const s = track(document);
+    await vi.advanceTimersByTimeAsync(100);
+    const root = addHost("div", document.body, "nimbus-related-host");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(targets).not.toContain(root);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(s.done()).toBe(true);
+  });
+
+  test("one disconnect stops the body and every root; each root observed once, even when moved", async () => {
+    const targets = observedTargets();
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    const root = addHost("x-app");
+    const s = track(document);
+    await vi.advanceTimersByTimeAsync(100);
+    document.body.append(root.host);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(s.done()).toBe(true);
+    expect(targets.filter((t) => t === root)).toHaveLength(1);
+    expect(targets).toContain(document.body);
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    root.append(document.createElement("div"));
+    await vi.advanceTimersByTimeAsync(1000);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

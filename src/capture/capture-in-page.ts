@@ -15,7 +15,7 @@ import type {
 import { fallbackBody } from "./fallback.ts";
 import { isRendered, isThin, readFullPageText, readVisibleText } from "./full-page.ts";
 import { chooseTrack, mainVideo, readTrack, trackSeam } from "./html5-track.ts";
-import { mainSection } from "./main-section.ts";
+import { gatherLandmarks, type Landmarks, mainSection } from "./main-section.ts";
 import { parsePublishedAt, readPageMeta } from "./page-meta.ts";
 import { SETTLE_MAX_MS, SETTLE_QUIET_MS, waitForSettle } from "./settle.ts";
 import { cleanCueText, joinTranscript } from "./transcript-text.ts";
@@ -358,6 +358,8 @@ interface Pick {
   readonly article: ReadabilityArticle | null;
   /** The text to save — the article's, or the main section's — or `null` for none yet. */
   readonly found: { readonly body: string; readonly fallback: "main" | undefined } | null;
+  /** The page's mains and articles, gathered once — only on a page that is not readerable. */
+  readonly landmarks?: Landmarks;
 }
 
 /**
@@ -378,29 +380,39 @@ function pick(): Pick {
       found: isThin(text) ? null : { body: text, fallback: undefined },
     };
   }
-  const main = mainSection(document);
+  // One composed walk serves the main section, the "marks a main" test, and
+  // `stillRendering`'s "main still loading" test.
+  const landmarks = gatherLandmarks(document);
+  const main = mainSection(document, landmarks);
   if (main !== null) {
-    return { readerable, article, found: { body: main.text, fallback: "main" } };
+    return { readerable, article, found: { body: main.text, fallback: "main" }, landmarks };
   }
   // A page that marks a main section, even one too thin or hidden to count, has
   // said where its content is: Readability's text there is its chrome.
-  const passes = !hasMainElement() && text.replace(/\s+/g, " ").length >= READABILITY_FAILED_BELOW;
-  return { readerable, article, found: passes ? { body: text, fallback: undefined } : null };
+  const passes =
+    !hasMainElement(landmarks) && text.replace(/\s+/g, " ").length >= READABILITY_FAILED_BELOW;
+  return {
+    readerable,
+    article,
+    found: passes ? { body: text, fallback: undefined } : null,
+    landmarks,
+  };
 }
 
-/** Whether the page has any `main` / `[role="main"]` element, rendered or not. */
-function hasMainElement(): boolean {
-  return document.querySelector('main, [role="main"]') !== null;
+/**
+ * Whether the page has any `main` / `[role="main"]` element, rendered or not —
+ * inside an open shadow root too.
+ */
+function hasMainElement(landmarks: Landmarks): boolean {
+  return landmarks.mains.length > 0;
 }
 
 /**
  * Whether the page has a `main` / `[role="main"]` and every one of them is
  * still thin: an app whose chrome rendered first while its content loads.
  */
-function mainStillLoading(): boolean {
-  const mains = [...document.querySelectorAll('main, [role="main"]')].filter(
-    (el): el is HTMLElement => el instanceof HTMLElement,
-  );
+function mainStillLoading(landmarks: Landmarks): boolean {
+  const { mains } = landmarks;
   return mains.length > 0 && mains.every((el) => isThin(readVisibleText(el, document)));
 }
 
@@ -410,7 +422,10 @@ function mainStillLoading(): boolean {
  * rendered its content yet.
  */
 function stillRendering(p: Pick): boolean {
-  return p.found === null || (!p.readerable && mainStillLoading());
+  return (
+    p.found === null ||
+    (!p.readerable && p.landmarks !== undefined && mainStillLoading(p.landmarks))
+  );
 }
 
 /**
@@ -436,6 +451,8 @@ async function captureReadable(start: PageContext, interactive: boolean): Promis
   }
   // A page whose article or main section is found keeps it, video or not; only
   // a page with neither has its caption track read.
+  // The track wait can take seconds, so the main section is looked for afresh:
+  // a `<main>` the page rendered meanwhile must count.
   return (await captureTrack(ctx, interactive)) ?? captureVisible(ctx, article);
 }
 

@@ -7,6 +7,10 @@ import "../../src/capture/capture-in-page.ts";
 import { readFullPageText } from "../../src/capture/full-page.ts";
 import { SETTLE_MAX_MS, SETTLE_QUIET_MS } from "../../src/capture/settle.ts";
 import type { CaptureResult } from "../../src/shared/types.ts";
+import { installBoxes, installCheckVisibility, installInnerText } from "./helpers/dom-stubs.ts";
+
+const inner = installInnerText();
+const boxes = installBoxes();
 
 type CaptureFn = (
   mode: string,
@@ -125,14 +129,15 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
-  Reflect.deleteProperty(document.body, "innerText");
+  inner.clear();
+  boxes.clear();
 });
 
 /** Over `THIN_CHARS` once whitespace is collapsed: enough to count as real text. */
 const LONG_TEXT = "Visible words the page rendered. ".repeat(10).trim();
 
 function stubInnerText(el: HTMLElement, value: string): void {
-  Object.defineProperty(el, "innerText", { value, configurable: true });
+  inner.setInnerText(el, value);
 }
 
 /**
@@ -142,7 +147,7 @@ function stubInnerText(el: HTMLElement, value: string): void {
 function addMainSection(text: string, tag = "main"): HTMLElement {
   const el = document.createElement(tag);
   el.textContent = "Short.";
-  el.getBoundingClientRect = () => ({ width: 800, height: 600 }) as DOMRect;
+  boxes.setBox(el, 800, 600);
   stubInnerText(el, text);
   document.body.append(el);
   return el;
@@ -551,11 +556,10 @@ describe("selection mode without a selection object", () => {
 
 describe("full-page shape", () => {
   function setInnerText(value: string): void {
-    Object.defineProperty(document.body, "innerText", { value, configurable: true });
+    inner.setInnerText(document.body, value);
   }
 
   afterEach(() => {
-    Reflect.deleteProperty(document.body, "innerText");
     document.body.style.display = "";
   });
 
@@ -581,19 +585,19 @@ describe("full-page shape", () => {
     }
   });
 
-  // jsdom has no checkVisibility; set it on the body to reach the branch a real
-  // browser takes, and delete it so the other tests keep jsdom's shape.
+  // jsdom has no checkVisibility; install it to reach the branch a real browser
+  // takes, and delete it so the other tests keep jsdom's shape.
   test.each([
     [false, ""],
     [true, "hello world"],
   ])("readFullPageText: body.checkVisibility() %s reads %j", (visible, expected) => {
     setInnerText("  hello \t world  ");
     expect("checkVisibility" in document.body).toBe(false);
-    Object.assign(document.body, { checkVisibility: () => visible });
+    const stub = installCheckVisibility(() => visible);
     try {
       expect(readFullPageText(document)).toBe(expected);
     } finally {
-      Reflect.deleteProperty(document.body, "checkVisibility");
+      stub.restore();
     }
   });
 
@@ -793,15 +797,11 @@ describe("HTML5 caption track", () => {
 
   test("the full shape on a non-YouTube page never reads the track", async () => {
     setSparseDocument();
-    Object.defineProperty(document.body, "innerText", { value: "", configurable: true });
-    try {
-      const track = addCaptionedVideo(["Not in full shape."]);
-      const result = await captureSettled("article", "full");
-      expect(result.body).toBe("http://localhost:3000/");
-      expect(track.modeWrites).toEqual([]);
-    } finally {
-      Reflect.deleteProperty(document.body, "innerText");
-    }
+    inner.setInnerText(document.body, "");
+    const track = addCaptionedVideo(["Not in full shape."]);
+    const result = await captureSettled("article", "full");
+    expect(result.body).toBe("http://localhost:3000/");
+    expect(track.modeWrites).toEqual([]);
   });
 
   test("a URL change while the track loads: no transcript, the new URL's bookmark", async () => {
@@ -823,6 +823,23 @@ describe("HTML5 caption track", () => {
     expect(result.body).toBe("http://localhost:3000/elsewhere");
     expect(result.readableFound).toBe(false);
     expect("transcript" in result).toBe(false);
+  });
+
+  test("a main section that renders while the track loads is still found", async () => {
+    setSparseDocument();
+    const track = addCaptionedVideo([]);
+    track.loaded = false;
+    vi.useFakeTimers();
+    const pending = getCapture()("article");
+    // Past the settle wait, so the <main> lands while the TRACK loads.
+    await vi.advanceTimersByTimeAsync(SETTLE_QUIET_MS + 1);
+    addMainSection(LONG_TEXT);
+    track.loaded = true;
+    track.element?.dispatchEvent(new Event("load"));
+    const result = await pending;
+
+    expect(result.body).toBe(LONG_TEXT);
+    expect(result.fallback).toBe("main");
   });
 
   test("a thin page whose captioned video has no cues falls through to the page text", async () => {
@@ -873,11 +890,8 @@ describe("one capture at a time", () => {
 
   // jsdom has no innerText; the full shape reads it.
   function withInnerText(text: string): void {
-    Object.defineProperty(document.body, "innerText", { value: text, configurable: true });
+    inner.setInnerText(document.body, text);
   }
-  afterEach(() => {
-    Reflect.deleteProperty(document.body, "innerText");
-  });
 
   test("readable and full on an ordinary page run separately, each in its own shape", async () => {
     setArticleDocument();
@@ -1146,7 +1160,7 @@ describe("hard pages: the readerable gate", () => {
     document.body.innerHTML = `<header>${shortParagraphs(8)}</header><main>Loading…</main>`;
     const main = document.querySelector("main");
     if (!(main instanceof HTMLElement)) throw new Error("fixture: no <main>");
-    main.getBoundingClientRect = () => ({ width: 800, height: 600 }) as DOMRect;
+    boxes.setBox(main, 800, 600);
     expect(readabilityLength()).toBeGreaterThanOrEqual(500);
     const pending = getCapture()("article");
     stubInnerText(main, LONG_TEXT);
@@ -1185,6 +1199,72 @@ describe("hard pages: the readerable gate", () => {
     expect(result.fallback).toBe("page");
     expect(result.body).toBe(LONG_TEXT);
   });
+
+  /** An app-shell custom element whose open root holds `main`, after the body's markup. */
+  function addShadowShell(main: HTMLElement): HTMLElement {
+    const shell = document.createElement("x-shell");
+    shell.attachShadow({ mode: "open" }).append(main);
+    document.body.append(shell);
+    return shell;
+  }
+
+  function shadowMain(markup: string): HTMLElement {
+    const main = document.createElement("main");
+    main.textContent = markup;
+    boxes.setBox(main, 800, 600);
+    return main;
+  }
+
+  test("not readerable, a rich main inside a shadow root: the main section", async () => {
+    document.title = "Console";
+    document.body.innerHTML = `<div class="feed">${shortParagraphs(18)}</div>`;
+    const main = shadowMain("Short.");
+    stubInnerText(main, LONG_TEXT);
+    addShadowShell(main);
+    expect(isProbablyReaderable(document)).toBe(false);
+    const result = await getCapture()("article", "readable", { interactive: false });
+
+    expect(result.fallback).toBe("main");
+    expect(result.body).toBe(LONG_TEXT);
+  });
+
+  test("not readerable, its only main thin inside a shadow root: waits, then the main that rendered", async () => {
+    const observers = countObservers();
+    vi.useFakeTimers();
+    document.body.innerHTML = `<header>${shortParagraphs(8)}</header>`;
+    const main = shadowMain("Loading…");
+    addShadowShell(main);
+    expect(readabilityLength()).toBeGreaterThanOrEqual(500);
+    const pending = getCapture()("article");
+    stubInnerText(main, LONG_TEXT);
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    const result = await pending;
+
+    expect(observers.count).toBe(1);
+    expect(result.fallback).toBe("main");
+    expect(result.body).toBe(LONG_TEXT);
+  });
+
+  test.each([["thin"], ["hidden"]])(
+    "not readerable, a %s main inside a shadow root: never Readability's text — the page text",
+    async (kind) => {
+      document.body.innerHTML = `<header>${shortParagraphs(8)}</header>`;
+      const header = document.querySelector("header");
+      if (!(header instanceof HTMLElement)) throw new Error("fixture: no <header>");
+      stubInnerText(header, LONG_TEXT);
+      const main = shadowMain("Loading…");
+      if (kind === "hidden") {
+        stubInnerText(main, LONG_TEXT);
+        main.style.display = "none";
+      }
+      addShadowShell(main);
+      expect(readabilityLength()).toBeGreaterThanOrEqual(500);
+      const result = await getCapture()("article", "readable", { interactive: false });
+
+      expect(result.fallback).toBe("page");
+      expect(result.body).toBe(LONG_TEXT);
+    },
+  );
 
   test("paragraphs a stylesheet hides do not make the page readerable", async () => {
     setArticleDocument();
