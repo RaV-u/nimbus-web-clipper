@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <!-- A thin main section: <main> holds one short line, the summary beside it is the content. The
+     capture waits in case the main is still loading; it stays too thin to count, Readability's text
+     is under 500 characters, so the clip is the page's visible text. -->
+  <meta charset="utf-8" />
+  <title>Thin main fixture</title>
+  <meta name="nimbus-expect" content="page" />
+  <meta name="nimbus-expect-text" content="PAGE-MARK" />
+</head>
+<body>
+  <div class="summary">
+    <h2>PAGE-MARK Team summary</h2>
+    <ul>
+      <li>Open incidents: 3</li>
+      <li>Deploys today: 3</li>
+      <li>Pending reviews: 3</li>
+      <li>Failing builds: 3</li>
+      <li>Stale branches: 3</li>
+      <li>Flaky tests: 3</li>
+      <li>Expiring certs: 3</li>
+      <li>Quota alerts: 3</li>
+    </ul>
+  </div>
+  <main><p>THIN-MAIN-MARK Nothing yet.</p></main>
+</body>
+</html>

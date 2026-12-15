@@ -1,7 +1,9 @@
 // Loopback mock of the Nimbus gateway's locked endpoints, plus a sample
 // article page to inject the related panel into. Dev/CI fixture only — never
 // bundled into dist/. Run directly: `bun run mock-gateway`.
+import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GATEWAY_PATHS } from "../../src/shared/gateway.ts";
 import { AGENT_LANES } from "../../src/shared/types.ts";
@@ -49,6 +51,11 @@ export const DEFAULT_PORT = 8765;
  * The same reasoning governs `og:image` below: it is relative for the same
  * ephemeral-port reason, and it is what gives `test/e2e/metadata.e2e.ts` an
  * absolutise path to assert on in a real browser.
+ *
+ * Its paragraphs are long enough for `isProbablyReaderable` to call it an
+ * article, so a readable clip of it is Readability's article — two short
+ * paragraphs alone would not be, and would be clipped as the page's text (see
+ * docs/architecture.md, "Hard pages").
  */
 function samplePage(canonicalHref: string): string {
   return `<!doctype html>
@@ -69,6 +76,10 @@ function samplePage(canonicalHref: string): string {
   panel has a real article context to render against.</p>
   <p>The extension reads the page title and canonical URL, asks the local Nimbus
   gateway for related items, and shows them in an on-demand side panel.</p>
+  <p>Because the primary copy lives on the device, the network becomes an
+  optimisation rather than a dependency: reading, searching and editing all keep
+  working on a train or in a basement, and a sync engine reconciles the copies
+  later, merging the rare edits that collide by rules the user can understand.</p>
 </body>
 </html>
 `;
@@ -143,6 +154,41 @@ CUE-ONE local-first software keeps your data.
 00:04.000 --> 00:06.000
 CUE-THREE and the work stays yours.
 `;
+
+/**
+ * The hard-pages corpus (`test/e2e/hard-pages.e2e.ts`), served at
+ * `GET /hard/<slug>`; the suite runs every slug listed here. Only these slugs,
+ * matched whole, are ever read: anything else — `../`, an unknown name — is a
+ * 404, so the route cannot be walked out of the fixture directory. The directory is resolved from this module's own
+ * location, never the cwd, so the route works from any working directory.
+ */
+export const HARD_PAGES: readonly string[] = [
+  "article",
+  "article-in-main",
+  "app-shell",
+  "stray-footer",
+  "dashboard",
+  "late-render",
+  "chrome-first",
+  "thin-main",
+  "empty-shell",
+  "hidden-main",
+];
+const HARD_PAGES_DIR = fileURLToPath(
+  new URL("../../test/e2e/fixtures/hard-pages/", import.meta.url),
+);
+const HARD_PAGE_PATH = /^\/hard\/([a-z0-9-]+)$/;
+
+async function hardPage(pathname: string): Promise<Response> {
+  const slug = HARD_PAGE_PATH.exec(pathname)?.[1];
+  if (slug === undefined || !HARD_PAGES.includes(slug)) {
+    return new Response(null, { status: 404 });
+  }
+  return new Response(await readFile(join(HARD_PAGES_DIR, `${slug}.html`), "utf8"), {
+    status: 200,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -241,6 +287,9 @@ export async function handleRequest(
       status: 200,
       headers: { "content-type": "text/vtt; charset=utf-8" },
     });
+  }
+  if (req.method === "GET" && url.pathname.startsWith("/hard/")) {
+    return hardPage(url.pathname);
   }
   if (req.method === "GET" && url.pathname === "/sample-bad-canonical") {
     return new Response(SAMPLE_PAGE_BAD_CANONICAL, {

@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 // test/unit/capture-in-page.test.ts
+
+import { isProbablyReaderable, Readability } from "@mozilla/readability";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import "../../src/capture/capture-in-page.ts";
 import { readFullPageText } from "../../src/capture/full-page.ts";
+import { SETTLE_MAX_MS, SETTLE_QUIET_MS } from "../../src/capture/settle.ts";
 import type { CaptureResult } from "../../src/shared/types.ts";
 
 type CaptureFn = (
@@ -51,6 +54,21 @@ function setArticleDocument(): void {
     </article>
     <footer>Copyright</footer>
   `;
+}
+
+/**
+ * An interactive capture of a thin page waits for the page to settle; this runs
+ * one through that wait under fake timers, to the longest it can take.
+ */
+async function captureSettled(...args: Parameters<CaptureFn>): Promise<CaptureResult> {
+  vi.useFakeTimers();
+  try {
+    const pending = getCapture()(...args);
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    return await pending;
+  } finally {
+    vi.useRealTimers();
+  }
 }
 
 function setSparseDocument(): void {
@@ -103,6 +121,48 @@ beforeEach(() => {
   // and without this every test that follows would silently inherit it.
   window.history.pushState({}, "", "/");
 });
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  Reflect.deleteProperty(document.body, "innerText");
+});
+
+/** Over `THIN_CHARS` once whitespace is collapsed: enough to count as real text. */
+const LONG_TEXT = "Visible words the page rendered. ".repeat(10).trim();
+
+function stubInnerText(el: HTMLElement, value: string): void {
+  Object.defineProperty(el, "innerText", { value, configurable: true });
+}
+
+/**
+ * A laid-out main section (jsdom has no layout or innerText, so both are
+ * stubbed) whose markup is thin enough for Readability to find nothing.
+ */
+function addMainSection(text: string, tag = "main"): HTMLElement {
+  const el = document.createElement(tag);
+  el.textContent = "Short.";
+  el.getBoundingClientRect = () => ({ width: 800, height: 600 }) as DOMRect;
+  stubInnerText(el, text);
+  document.body.append(el);
+  return el;
+}
+
+/** Counts the MutationObservers constructed from here on: one per settle wait. */
+function countObservers(): { count: number } {
+  const counter = { count: 0 };
+  const Real = MutationObserver;
+  vi.stubGlobal(
+    "MutationObserver",
+    class extends Real {
+      constructor(cb: MutationCallback) {
+        super(cb);
+        counter.count++;
+      }
+    },
+  );
+  return counter;
+}
 
 describe("__nimbusCapture registration", () => {
   test("importing the module exposes __nimbusCapture on globalThis", () => {
@@ -233,7 +293,7 @@ describe("fallback (no readable article)", () => {
   test("falls back to the meta description when Readability finds nothing", async () => {
     setSparseDocument();
     addMetaDescription("A short blurb about a sparse page.");
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.mode).toBe("article");
     expect(result.readableFound).toBe(false);
@@ -243,7 +303,7 @@ describe("fallback (no readable article)", () => {
 
   test("falls back to the URL when there is no meta description either", async () => {
     setSparseDocument();
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.readableFound).toBe(false);
     expect(result.body).toBe("http://localhost:3000/");
@@ -252,7 +312,7 @@ describe("fallback (no readable article)", () => {
   test("an og:description-only meta tag is not honored — falls back to the URL", async () => {
     setSparseDocument();
     addOgDescription("Open Graph description, not the standard meta description.");
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.readableFound).toBe(false);
     expect(result.body).toBe("http://localhost:3000/");
@@ -261,7 +321,7 @@ describe("fallback (no readable article)", () => {
   test("a blank meta description is treated as absent", async () => {
     setSparseDocument();
     addMetaDescription("   ");
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.readableFound).toBe(false);
     expect(result.body).toBe("http://localhost:3000/");
@@ -270,7 +330,7 @@ describe("fallback (no readable article)", () => {
   test("canonicalUrl is still surfaced on a fallback capture", async () => {
     setSparseDocument();
     addCanonicalLink("http://localhost:3000/sparse");
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.canonicalUrl).toBe("http://localhost:3000/sparse");
     expect(result.readableFound).toBe(false);
@@ -407,7 +467,7 @@ describe("source metadata", () => {
     setSparseDocument();
     addMeta("name", "author", "Ada Lovelace");
 
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.readableFound).toBe(false);
     expect(result.source?.author).toBe("Ada Lovelace");
@@ -429,7 +489,7 @@ describe("source metadata", () => {
       author: { "@type": "Person", name: "Ada Lovelace" },
     });
 
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.readableFound).toBe(false);
     expect(result.source?.author).toBeUndefined();
@@ -441,7 +501,7 @@ describe("source metadata", () => {
     setSparseDocument();
     document.documentElement.removeAttribute("lang");
 
-    expect((await getCapture()("article")).source).toBeUndefined();
+    expect((await captureSettled("article")).source).toBeUndefined();
   });
 
   // The page's own meta tags carry no date here — only Readability's JSON-LD
@@ -545,7 +605,7 @@ describe("full-page shape", () => {
   test("full shape captures the visible text without a Readability parse", async () => {
     setArticleDocument();
     setInnerText("Nav One Two\n\nThe whole page text\n\nCopyright");
-    const result = await getCapture()("article", "full");
+    const result = await captureSettled("article", "full");
 
     expect(result.mode).toBe("article");
     expect(result.readableFound).toBe(true);
@@ -561,14 +621,14 @@ describe("full-page shape", () => {
     meta.setAttribute("property", "og:site_name");
     meta.setAttribute("content", "Example Site");
     document.head.appendChild(meta);
-    expect((await getCapture()("article", "full")).source?.siteName).toBe("Example Site");
+    expect((await captureSettled("article", "full")).source?.siteName).toBe("Example Site");
   });
 
   test("full shape with no text falls back to the meta description, unreadable", async () => {
     setArticleDocument();
     addMetaDescription("A description");
     setInnerText("   \n  ");
-    const result = await getCapture()("article", "full");
+    const result = await captureSettled("article", "full");
 
     expect(result.body).toBe("A description");
     expect(result.readableFound).toBe(false);
@@ -577,7 +637,7 @@ describe("full-page shape", () => {
   test("full shape with no text and no description falls back to the URL", async () => {
     setArticleDocument();
     setInnerText("");
-    const result = await getCapture()("article", "full");
+    const result = await captureSettled("article", "full");
 
     expect(result.body).toBe("http://localhost:3000/");
     expect(result.readableFound).toBe(false);
@@ -595,7 +655,7 @@ describe("full-page shape", () => {
     setArticleDocument();
     setInnerText("hidden script text");
     document.body.style.display = "none";
-    const result = await getCapture()("article", "full");
+    const result = await captureSettled("article", "full");
 
     expect(result.body).toBe("http://localhost:3000/");
     expect(result.readableFound).toBe(false);
@@ -686,7 +746,7 @@ describe("HTML5 caption track", () => {
   test("no article and a captioned video: the track's cues are the clip", async () => {
     setSparseDocument();
     const track = addCaptionedVideo(["Hello <b>there</b>.", "General &amp; Kenobi."]);
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result).toEqual({
       url: "http://localhost:3000/",
@@ -712,10 +772,10 @@ describe("HTML5 caption track", () => {
     expect(track.modeWrites).toEqual([]);
   });
 
-  test("a captioned video whose track has no cues falls back to the bookmark", async () => {
+  test("a captioned video whose track has no cues falls through, here to the bookmark", async () => {
     setSparseDocument();
     addCaptionedVideo([]);
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.body).toBe("http://localhost:3000/");
     expect(result.readableFound).toBe(false);
@@ -725,7 +785,7 @@ describe("HTML5 caption track", () => {
   test("a video that is not laid out is not the main video", async () => {
     setSparseDocument();
     const track = addCaptionedVideo(["Offscreen."], 0, 0);
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.body).toBe("http://localhost:3000/");
     expect(track.modeWrites).toEqual([]);
@@ -736,7 +796,7 @@ describe("HTML5 caption track", () => {
     Object.defineProperty(document.body, "innerText", { value: "", configurable: true });
     try {
       const track = addCaptionedVideo(["Not in full shape."]);
-      const result = await getCapture()("article", "full");
+      const result = await captureSettled("article", "full");
       expect(result.body).toBe("http://localhost:3000/");
       expect(track.modeWrites).toEqual([]);
     } finally {
@@ -748,7 +808,10 @@ describe("HTML5 caption track", () => {
     setSparseDocument();
     const track = addCaptionedVideo(["Old page words."]);
     track.loaded = false;
+    vi.useFakeTimers();
     const pending = getCapture()("article");
+    // Past the settle wait first, so the move happens while the TRACK loads.
+    await vi.advanceTimersByTimeAsync(SETTLE_QUIET_MS + 1);
     window.history.pushState({}, "", "/elsewhere");
     document.title = "Elsewhere";
     track.loaded = true;
@@ -762,9 +825,31 @@ describe("HTML5 caption track", () => {
     expect("transcript" in result).toBe(false);
   });
 
+  test("a thin page whose captioned video has no cues falls through to the page text", async () => {
+    setSparseDocument();
+    addCaptionedVideo([]);
+    stubInnerText(document.body, LONG_TEXT);
+    const result = await captureSettled("article");
+
+    expect(result.body).toBe(LONG_TEXT);
+    expect(result.fallback).toBe("page");
+    expect("transcript" in result).toBe(false);
+  });
+
+  test("a thin page whose captioned video has cues: the transcript, no fallback", async () => {
+    setSparseDocument();
+    addCaptionedVideo(["Spoken words."]);
+    stubInnerText(document.body, LONG_TEXT);
+    const result = await captureSettled("article");
+
+    expect(result.body).toBe("Spoken words.");
+    expect(result.transcript).toBe("track");
+    expect("fallback" in result).toBe(false);
+  });
+
   test("nothing at all: the bookmark", async () => {
     setSparseDocument();
-    const result = await getCapture()("article");
+    const result = await captureSettled("article");
 
     expect(result.body).toBe("http://localhost:3000/");
     expect(result.readableFound).toBe(false);
@@ -832,5 +917,344 @@ describe("one capture at a time", () => {
     (globalThis as unknown as { __nimbusCaptureInFlight: unknown }).__nimbusCaptureInFlight = old;
     const result = await getCapture()("article");
     expect(result.body).toContain("local-first index");
+  });
+});
+
+describe("hard pages: the readable chain", () => {
+  test("not thin: the article, and no settle wait at all", async () => {
+    const observers = countObservers();
+    setArticleDocument();
+    const result = await getCapture()("article");
+
+    expect(result.body).toContain("local-first index");
+    expect("fallback" in result).toBe(false);
+    expect(observers.count).toBe(0);
+  });
+
+  test("thin: waits, and content that arrives during the wait is the article", async () => {
+    const observers = countObservers();
+    vi.useFakeTimers();
+    setSparseDocument();
+    const pending = getCapture()("article");
+    setArticleDocument();
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    const result = await pending;
+
+    expect(observers.count).toBe(1);
+    expect(result.readableFound).toBe(true);
+    expect(result.body).toContain("local-first index");
+    expect("fallback" in result).toBe(false);
+  });
+
+  test("still thin after the wait: the main section's visible text", async () => {
+    setSparseDocument();
+    addMainSection(LONG_TEXT);
+    const result = await captureSettled("article");
+
+    expect(result).toEqual({
+      url: "http://localhost:3000/",
+      title: "Sparse Page",
+      mode: "article",
+      body: LONG_TEXT,
+      readableFound: true,
+      fallback: "main",
+    });
+  });
+
+  test("no main section: the whole page's visible text", async () => {
+    setSparseDocument();
+    stubInnerText(document.body, LONG_TEXT);
+    const result = await captureSettled("article");
+
+    expect(result.body).toBe(LONG_TEXT);
+    expect(result.readableFound).toBe(true);
+    expect(result.fallback).toBe("page");
+  });
+
+  test("no text anywhere: the bookmark, with no fallback marker", async () => {
+    setSparseDocument();
+    const result = await captureSettled("article");
+
+    expect(result.body).toBe("http://localhost:3000/");
+    expect(result.readableFound).toBe(false);
+    expect("fallback" in result).toBe(false);
+  });
+
+  test("non-interactive: no wait, straight on to the main section", async () => {
+    const observers = countObservers();
+    setSparseDocument();
+    addMainSection(LONG_TEXT);
+    const result = await getCapture()("article", "readable", { interactive: false });
+
+    expect(observers.count).toBe(0);
+    expect(result.fallback).toBe("main");
+    expect(result.body).toBe(LONG_TEXT);
+  });
+
+  test("non-interactive with no main section: the page text, still no wait", async () => {
+    const observers = countObservers();
+    setSparseDocument();
+    stubInnerText(document.body, LONG_TEXT);
+    const result = await getCapture()("article", "readable", { interactive: false });
+
+    expect(observers.count).toBe(0);
+    expect(result.fallback).toBe("page");
+  });
+
+  test.each([["readable"], ["full"]])(
+    "%s: a URL change during the settle wait is the new page's bookmark",
+    async (shape) => {
+      vi.useFakeTimers();
+      setSparseDocument();
+      stubInnerText(document.body, "A little old text.");
+      const pending = getCapture()("article", shape);
+      window.history.pushState({}, "", "/moved");
+      document.title = "Moved";
+      await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+      const result = await pending;
+
+      expect(result.url).toBe("http://localhost:3000/moved");
+      expect(result.title).toBe("Moved");
+      expect(result.body).toBe("http://localhost:3000/moved");
+      expect(result.readableFound).toBe(false);
+      expect("fallback" in result).toBe(false);
+    },
+  );
+
+  test("a title the page sets during the wait is the clip's title", async () => {
+    vi.useFakeTimers();
+    setSparseDocument();
+    const pending = getCapture()("article");
+    document.title = "Late Title";
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+
+    expect((await pending).title).toBe("Late Title");
+  });
+
+  test("a hash-only change during the wait keeps the start URL", async () => {
+    vi.useFakeTimers();
+    setSparseDocument();
+    const pending = getCapture()("article");
+    window.history.pushState({}, "", "#section-2");
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    const result = await pending;
+
+    expect(result.url).toBe("http://localhost:3000/");
+    expect(result.body).toBe("http://localhost:3000/");
+  });
+
+  test("full shape, thin: waits, then reads the page again, with no fallback marker", async () => {
+    const observers = countObservers();
+    vi.useFakeTimers();
+    setSparseDocument();
+    stubInnerText(document.body, "Loading");
+    const pending = getCapture()("article", "full");
+    stubInnerText(document.body, LONG_TEXT);
+    document.body.append(document.createElement("div"));
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    const result = await pending;
+
+    expect(observers.count).toBe(1);
+    expect(result.body).toBe(LONG_TEXT);
+    expect(result.readableFound).toBe(true);
+    expect("fallback" in result).toBe(false);
+  });
+
+  test("full shape, still thin after the wait: that text, not a fallback", async () => {
+    setSparseDocument();
+    stubInnerText(document.body, "Just this.");
+    const result = await captureSettled("article", "full");
+
+    expect(result.body).toBe("Just this.");
+    expect("fallback" in result).toBe(false);
+  });
+});
+
+/**
+ * `n` short paragraphs, each under the 140 characters `isProbablyReaderable`
+ * needs before a paragraph counts: Readability still joins them into text, but
+ * the page does not read as an article.
+ */
+function shortParagraphs(n: number): string {
+  return Array.from(
+    { length: n },
+    (_, i) =>
+      `<p>Row ${i + 1}: a short status line from the service, under the readerable bar.</p>`,
+  ).join("");
+}
+
+/** Readability's text on the page as it stands, whitespace collapsed: a test's premise. */
+function readabilityLength(): number {
+  const article = new Readability(document.cloneNode(true) as Document).parse();
+  return (article?.textContent ?? "").replace(/\s+/g, " ").trim().length;
+}
+
+describe("hard pages: the readerable gate", () => {
+  test("a readerable page keeps the article, even beside a main section", async () => {
+    const observers = countObservers();
+    setArticleDocument();
+    addMainSection(LONG_TEXT);
+    expect(isProbablyReaderable(document)).toBe(true);
+    const result = await getCapture()("article");
+
+    expect(result.body).toContain("local-first index");
+    expect("fallback" in result).toBe(false);
+    expect(observers.count).toBe(0);
+  });
+
+  test("not readerable, with a main section: the main section, though Readability returned 1,200 characters", async () => {
+    const observers = countObservers();
+    document.title = "Console";
+    document.body.innerHTML = `<div class="feed">${shortParagraphs(18)}</div>`;
+    addMainSection(LONG_TEXT);
+    expect(isProbablyReaderable(document)).toBe(false);
+    expect(readabilityLength()).toBeGreaterThanOrEqual(1_200);
+    const result = await getCapture()("article");
+
+    expect(result.fallback).toBe("main");
+    expect(result.body).toBe(LONG_TEXT);
+    expect(observers.count).toBe(0);
+  });
+
+  test("not readerable, no main section, Readability under 500 characters: on to the page text", async () => {
+    document.body.innerHTML = `<div class="feed">${shortParagraphs(3)}</div>`;
+    stubInnerText(document.body, LONG_TEXT);
+    const length = readabilityLength();
+    expect(length).toBeGreaterThanOrEqual(200);
+    expect(length).toBeLessThan(500);
+    const result = await getCapture()("article", "readable", { interactive: false });
+
+    expect(result.fallback).toBe("page");
+    expect(result.body).toBe(LONG_TEXT);
+  });
+
+  test("not readerable, no main section, Readability at 500 characters or more: the article", async () => {
+    const observers = countObservers();
+    document.body.innerHTML = `<div class="feed">${shortParagraphs(8)}</div>`;
+    expect(isProbablyReaderable(document)).toBe(false);
+    expect(readabilityLength()).toBeGreaterThanOrEqual(500);
+    const result = await getCapture()("article");
+
+    expect(result.body).toContain("Row 8: a short status line");
+    expect("fallback" in result).toBe(false);
+    expect(observers.count).toBe(0);
+  });
+
+  test("not readerable, its main still thin: waits, then the main section that rendered", async () => {
+    const observers = countObservers();
+    vi.useFakeTimers();
+    document.body.innerHTML = `<header>${shortParagraphs(8)}</header><main>Loading…</main>`;
+    const main = document.querySelector("main");
+    if (!(main instanceof HTMLElement)) throw new Error("fixture: no <main>");
+    main.getBoundingClientRect = () => ({ width: 800, height: 600 }) as DOMRect;
+    expect(readabilityLength()).toBeGreaterThanOrEqual(500);
+    const pending = getCapture()("article");
+    stubInnerText(main, LONG_TEXT);
+    main.append(document.createElement("table"));
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    const result = await pending;
+
+    expect(observers.count).toBe(1);
+    expect(result.fallback).toBe("main");
+    expect(result.body).toBe(LONG_TEXT);
+  });
+
+  test("not readerable, its main still thin, non-interactive: no wait, never Readability's text — the page text", async () => {
+    const observers = countObservers();
+    document.body.innerHTML = `<header>${shortParagraphs(8)}</header><main>Loading…</main>`;
+    stubInnerText(document.body, LONG_TEXT);
+    expect(readabilityLength()).toBeGreaterThanOrEqual(500);
+    const result = await getCapture()("article", "readable", { interactive: false });
+
+    expect(observers.count).toBe(0);
+    expect(result.fallback).toBe("page");
+    expect(result.body).toBe(LONG_TEXT);
+  });
+
+  test("not readerable, its main still thin when the wait ends: the page text, not Readability's", async () => {
+    const observers = countObservers();
+    vi.useFakeTimers();
+    document.body.innerHTML = `<header>${shortParagraphs(8)}</header><main>Loading…</main>`;
+    stubInnerText(document.body, LONG_TEXT);
+    expect(readabilityLength()).toBeGreaterThanOrEqual(500);
+    const pending = getCapture()("article");
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    const result = await pending;
+
+    expect(observers.count).toBe(1);
+    expect(result.fallback).toBe("page");
+    expect(result.body).toBe(LONG_TEXT);
+  });
+
+  test("paragraphs a stylesheet hides do not make the page readerable", async () => {
+    setArticleDocument();
+    const style = document.createElement("style");
+    style.textContent = "article { display: none; }";
+    document.head.append(style);
+    addMainSection(LONG_TEXT);
+    const result = await getCapture()("article", "readable", { interactive: false });
+
+    expect(result.fallback).toBe("main");
+    expect(result.body).toBe(LONG_TEXT);
+  });
+});
+
+describe("hard pages: coalescing", () => {
+  test('an omitted shape and "readable" share one run', async () => {
+    vi.useFakeTimers();
+    setSparseDocument();
+    const a = getCapture()("article");
+    const b = getCapture()("article", "readable");
+    expect(b).toBe(a);
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    await a;
+  });
+
+  test("two concurrent identical calls share one run", async () => {
+    const observers = countObservers();
+    vi.useFakeTimers();
+    setSparseDocument();
+    const a = getCapture()("article", "full");
+    const b = getCapture()("article", "full");
+    expect(b).toBe(a);
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    await a;
+    expect(observers.count).toBe(1);
+  });
+
+  test("a full call during a readable run runs separately", async () => {
+    const observers = countObservers();
+    vi.useFakeTimers();
+    setSparseDocument();
+    const a = getCapture()("article", "readable");
+    const b = getCapture()("article", "full");
+    expect(b).not.toBe(a);
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    await Promise.all([a, b]);
+    expect(observers.count).toBe(2);
+  });
+
+  test("a non-interactive call during an interactive run runs on its own, at once", async () => {
+    vi.useFakeTimers();
+    setSparseDocument();
+    stubInnerText(document.body, LONG_TEXT);
+    const a = getCapture()("article");
+    const b = getCapture()("article", "readable", { interactive: false });
+    expect(b).not.toBe(a);
+    expect((await b).fallback).toBe("page");
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    await a;
+  });
+
+  test("a settled run frees its slot: the next identical call starts afresh", async () => {
+    vi.useFakeTimers();
+    setSparseDocument();
+    const a = getCapture()("article");
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    await a;
+    const b = getCapture()("article");
+    expect(b).not.toBe(a);
+    await vi.advanceTimersByTimeAsync(SETTLE_MAX_MS);
+    await b;
   });
 });
