@@ -37,6 +37,7 @@ import { safeHttpUrl } from "../shared/safe-url.ts";
 import {
   type AgentError,
   type AgentLane,
+  type CaptureShape,
   CLIP_SERVICE,
   type ClipPostResult,
   type ConfiguredOrigin,
@@ -64,12 +65,19 @@ import {
   itemArmPolicy,
   meetsFloor,
   offeredLanes,
+  offeredOnAnyPage,
 } from "./agents-capability.ts";
 import type { CaptureOutcome } from "./capture-tab.ts";
 import { type RawScopeGap, withLabel } from "./http-json.ts";
 
 export interface CaptureDeps {
-  readonly captureTab: (tabId: number, expectedUrl: string) => Promise<CaptureOutcome>;
+  readonly captureTab: (
+    tabId: number,
+    expectedUrl: string,
+    shape: CaptureShape,
+  ) => Promise<CaptureOutcome>;
+  /** The remembered default — the panel's save clips in the shape the popup shows. */
+  readonly captureShape: () => Promise<CaptureShape>;
   readonly previewEnabled: () => Promise<boolean>;
   readonly now: () => number;
 }
@@ -85,7 +93,10 @@ export async function handleCapture(
   req: CaptureRequest,
   tabId: number,
 ): Promise<CaptureResponse> {
-  const out = await deps.captureTab(tabId, req.pageUrl);
+  // A pref that cannot be read falls back to readable, as quickClip does: a
+  // storage hiccup must not refuse the panel's save.
+  const shape = await deps.captureShape().catch(() => "readable" as const);
+  const out = await deps.captureTab(tabId, req.pageUrl, shape);
   if (!out.ok) {
     return { kind: "capture", ok: false, reason: out.reason };
   }
@@ -96,6 +107,9 @@ export async function handleCapture(
   const preview = buildClipPreview(
     buildClipPayload(out.capture, [], deps.now()),
     out.capture.canonicalRejected,
+    shape,
+    out.capture.transcript,
+    out.capture.fallback,
   );
   return { kind: "capture", ok: true, capture: out.capture, preview };
 }
@@ -119,6 +133,8 @@ export interface ClipDeps {
     payload: ReturnType<typeof buildClipPayload>,
   ) => Promise<ClipPostResult>;
   readonly updateQueue: (mutator: (q: QueuedClip[]) => QueuedClip[]) => Promise<QueuedClip[]>;
+  /** Remember the tags a clip sent, for the popup to offer back. May reject. */
+  readonly recordTags: (tags: readonly string[]) => Promise<void>;
   readonly nowMs: () => number;
 }
 
@@ -149,7 +165,32 @@ export async function handlePair(deps: PairDeps, req: PairRequest): Promise<Pair
   return { kind: "pair", ok: true, label: r.label };
 }
 
-export async function handleClip(deps: ClipDeps, req: ClipRequest): Promise<ClipResponse> {
+/**
+ * Remember a clip's tags once it has truly been accepted or queued. Awaited, so
+ * the MV3 worker cannot suspend before the write lands; swallowed, because a
+ * failed history write must never fail the clip it follows.
+ */
+async function maybeRecordTags(
+  deps: ClipDeps,
+  tags: readonly string[],
+  rememberTags: boolean,
+): Promise<void> {
+  if (!rememberTags || tags.length === 0) {
+    return;
+  }
+  await deps.recordTags(tags).catch(() => undefined);
+}
+
+/**
+ * `rememberTags` is the CALLER's word that the sender is one of the extension's
+ * own pages (the popup) — never a content script, which could otherwise plant
+ * suggestions in the popup by sending its own `clip`.
+ */
+export async function handleClip(
+  deps: ClipDeps,
+  req: ClipRequest,
+  rememberTags: boolean,
+): Promise<ClipResponse> {
   const conn = await deps.getConnection();
   if (conn === null) {
     return { kind: "clip", ok: false, reason: "not_paired" };
@@ -157,11 +198,13 @@ export async function handleClip(deps: ClipDeps, req: ClipRequest): Promise<Clip
   const payload = buildClipPayload(req.capture, req.tags, deps.nowMs());
   const r = await deps.postClip(conn.origin, conn.token, payload);
   if (r.ok) {
+    await maybeRecordTags(deps, req.tags, rememberTags);
     return { kind: "clip", ok: true, status: r.status, bookmarked: !req.capture.readableFound };
   }
   // Transient failures are queued and retried; 400/413 are terminal and are not.
   if (r.reason === "unreachable" || r.reason === "server_error" || r.reason === "rate_limited") {
     await deps.updateQueue((q) => enqueue(q, { payload, queuedAt: deps.nowMs(), attempts: 0 }));
+    await maybeRecordTags(deps, req.tags, rememberTags);
     return { kind: "clip", ok: false, reason: r.reason, queued: true };
   }
   return { kind: "clip", ok: false, reason: r.reason };
@@ -402,7 +445,7 @@ async function resolveFileSurface(
 }
 
 /**
- * Never-clip-twice (roadmap 1.1): is this page already in Nimbus?
+ * Never-clip-twice (architecture.md, "never-clip-twice"): is this page already in Nimbus?
  *
  * ONE read — `resolveItem` on the page's own URL — for any http(s) page,
  * recognised or not: a blog post is the case that matters and `handleResolve`
@@ -426,6 +469,9 @@ export async function handleClipLookup(
   sender: { readonly tabId?: number } = {},
 ): Promise<ClipLookupResponse> {
   const none: ClipLookupResponse = { kind: "clip-lookup", state: "none" };
+  // Deliberately also excludes Options (it has a tab id too): this only withholds a
+  // hint, and Options never sends clip-lookup. Unlike the tag-history checks, which
+  // use `isExtensionPage`, nothing here depends on telling the two apart.
   if (sender.tabId !== undefined) return none;
   const pageUrl = safeHttpUrl(req.pageUrl);
   if (pageUrl === null) return none;
@@ -454,13 +500,27 @@ export async function handleResolve(
 ): Promise<ResolveResponse> {
   const recognition = recognise(req.pageUrl, await deps.getOrigins());
   if (!recognition.ok) {
-    // Nothing to ask the gateway about — and no request is made. `fetchable:false`
-    // because an unrecognised page is not a fetch candidate either.
+    // Nothing to RESOLVE — no item, no resolve request. `fetchable:false` because an
+    // unrecognised page is not a fetch candidate either. Paired, the roster is still
+    // read: a summoned lane (`huddle`, `excellence`) is offered on any page, and fails closed
+    // without it. Unpaired, no request at all. The ambient cue never reaches here —
+    // `decideAmbient` stops at an unrecognised page first — so only the user
+    // opening the panel or palette costs this one read.
+    const unrecognised = await deps.getConnection();
+    const offered =
+      unrecognised === null
+        ? {}
+        : {
+            offeredLanes: offeredOnAnyPage(
+              await deps.readAgentRoster(unrecognised.origin, unrecognised.token),
+            ),
+          };
     return {
       kind: "resolve",
       ok: true,
       recognition,
       outcome: { kind: "not-indexed", fetchable: false },
+      ...offered,
     };
   }
   // Read BEFORE the home branch, on purpose: this is a `chrome.storage` read,
@@ -720,6 +780,23 @@ type ResolveForAgent =
       readonly term: string;
     }
   | {
+      /** A resource lane (`janitor`): the selected resource id, and nothing from the page. */
+      readonly ok: true;
+      readonly scope: "resource";
+      readonly origin: string;
+      readonly token: string;
+      readonly label: string;
+      readonly ref: string;
+    }
+  | {
+      /** A summoned lane (`huddle`, `excellence`): no page input at all, so nothing but the pairing. */
+      readonly ok: true;
+      readonly scope: "summoned";
+      readonly origin: string;
+      readonly token: string;
+      readonly label: string;
+    }
+  | {
       readonly ok: true;
       readonly scope: "file";
       readonly origin: string;
@@ -745,7 +822,7 @@ type ResolveForAgent =
  * rather than a growing list of positional arguments — the third and fourth
  * (`itemId`, `term`) are optional and easy to transpose at a call site.
  */
-type LaneInvocation = Pick<AgentRunRequest, "lane" | "pageUrl" | "itemId" | "term">;
+type LaneInvocation = Pick<AgentRunRequest, "lane" | "pageUrl" | "itemId" | "term" | "resourceRef">;
 
 /**
  * The term-lane half of {@link resolveForAgent}, which shares no step with the page
@@ -787,6 +864,51 @@ async function resolveTermLane(
     token: termConn.token,
     label: termConn.label,
     term: req.term,
+  };
+}
+
+/**
+ * The summoned-lane half of {@link resolveForAgent}: the pairing and nothing else.
+ *
+ * No recogniser gate and no resolve call, for the term lane's reason and one more:
+ * a summoned lane sends NO page input at all (`huddle` and `excellence` post `{}`), so the page
+ * the user happens to be on is not part of the question. Like the term lane, it
+ * needs only the `agents` scope.
+ */
+async function resolveSummonedLane(
+  deps: Pick<AgentStateDeps, "getConnection">,
+): Promise<ResolveForAgent> {
+  const conn = await deps.getConnection();
+  if (conn === null) {
+    return { ok: false, reason: "not_paired" };
+  }
+  return { ok: true, scope: "summoned", origin: conn.origin, token: conn.token, label: conn.label };
+}
+
+/**
+ * The resource-lane half of {@link resolveForAgent}: the selected ref and the
+ * pairing. No recogniser gate and no resolve — the ref is not a page property —
+ * in the same order as {@link resolveTermLane}: the missing input is named first
+ * (`no_resource`, the answer to a forged message), then `not_paired`.
+ */
+async function resolveResourceLane(
+  deps: Pick<AgentStateDeps, "getConnection">,
+  req: LaneInvocation,
+): Promise<ResolveForAgent> {
+  if (req.resourceRef === undefined) {
+    return { ok: false, reason: "no_resource" };
+  }
+  const conn = await deps.getConnection();
+  if (conn === null) {
+    return { ok: false, reason: "not_paired" };
+  }
+  return {
+    ok: true,
+    scope: "resource",
+    origin: conn.origin,
+    token: conn.token,
+    label: conn.label,
+    ref: req.resourceRef,
   };
 }
 
@@ -876,6 +998,12 @@ async function resolveForAgent(
   const lane = req.lane;
   if (LANE_RULES[lane].input === "term") {
     return await resolveTermLane(deps, req);
+  }
+  if (LANE_RULES[lane].input === "summoned") {
+    return await resolveSummonedLane(deps);
+  }
+  if (LANE_RULES[lane].input === "resource") {
+    return await resolveResourceLane(deps, req);
   }
   const recognition = recognise(req.pageUrl, await deps.getOrigins());
   if (!recognition.ok) {
@@ -977,7 +1105,13 @@ type AgentParams =
    *  incident's item id. Mutually exclusive with `service` — sending both is a -32602. */
   | { incidentId: string }
   /** The forge coordinate, unsplit — `requireFileParam`'s forge arm upstream. */
-  | { service: string; repo: string; refAndPath: string };
+  | { service: string; repo: string; refAndPath: string }
+  /** A summoned lane's body: nothing. Each summoned lane's gateway defaults its own scope and window. */
+  | Record<string, never>
+  /** A resource lane's body: the ref alone. `janitor`'s `idleDays`, `cleanupAction` and
+   *  `allowGaps` are never sent — the gateway's strict defaults stand, and this client
+   *  proposes no cleanup. */
+  | { resourceRef: string };
 
 function agentParams(
   lane: AgentLane,
@@ -1000,6 +1134,12 @@ function agentParams(
       repo: resolved.repo,
       refAndPath: resolved.refAndPath,
     };
+  }
+  if (resolved.scope === "summoned") {
+    return {};
+  }
+  if (resolved.scope === "resource") {
+    return { resourceRef: resolved.ref };
   }
   if (resolved.scope === "term") {
     // `{ term }` and nothing else. `agents.glossary` also accepts `limit`, and
@@ -1051,15 +1191,20 @@ function agentParams(
       // already the candidate the user picked.
       return { incidentId: resolved.item.id };
     case "glossary":
+    case "huddle":
+    case "excellence":
+    case "janitor":
     case "catchup":
     case "decisions":
     case "expert":
       // Two facts, one case.
       //
-      // `glossary`, `catchup` and `decisions` are unreachable here:
+      // `glossary`, `huddle`, `excellence`, `janitor`, `catchup` and `decisions` are unreachable here:
       // `LANE_RULES[lane].input` routes `glossary` to `resolveTermLane` (scope
-      // `"term"`) and the two remaining service lanes to the `kind === "home"`
-      // branch (scope `"service"`) above, so `resolveForAgent` never returns
+      // `"term"`), `huddle` and `excellence` to `resolveSummonedLane` (scope `"summoned"`), `janitor` to
+      // `resolveResourceLane` (scope `"resource"`), and the
+      // two remaining service lanes to the `kind === "home"` branch (scope
+      // `"service"`) above, so `resolveForAgent` never returns
       // `scope: "item"` for any of them. They are grouped onto `expert`'s
       // REACHABLE case rather than given a dead one of their own — the value they
       // would need if one ever did land here is the one `expert` returns, and a
@@ -1080,8 +1225,15 @@ function agentParams(
   }
 }
 
-/** The cache key for a lane: the item, the service, or the term it is about. */
+/** The cache key for a lane: the item, the service, or the term it is about — or,
+ *  for a summoned lane, nothing: one run shared across every page it is asked on. */
 function subjectFor(resolved: ResolveForAgent & { ok: true }): RunSubject {
+  if (resolved.scope === "summoned") {
+    return { kind: "summoned" };
+  }
+  if (resolved.scope === "resource") {
+    return { kind: "resource", ref: resolved.ref };
+  }
   if (resolved.scope === "service") {
     return { kind: "service", service: resolved.service };
   }
@@ -1138,7 +1290,7 @@ export async function handleAgentRun(
   // the same reason `handleResolve` does: an upgraded gateway must be reflected
   // without re-pairing. A failed read is `unavailable`, never a throw — the lane
   // must still run. Only the `item` scope's `agentParams` branch ever consults the
-  // version (`expert` on `pr`), so a `service`/`term`/`file` lane pays nothing for it.
+  // version (`expert` on `pr`), so a `service`/`term`/`file`/`summoned`/`resource` lane pays nothing for it.
   const roster =
     resolved.scope === "item"
       ? await deps

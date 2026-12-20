@@ -62,8 +62,8 @@ const Q_AGREE = "What do these agree on?";
 /**
  * The questions a tab set earns, from the SHAPE of what was recognised.
  *
- * This is what keeps the feature on the right side of the roadmap's "not a
- * generic ask box" non-goal: the surface leads with what it already knows about
+ * This is what keeps the feature on the right side of the roadmap's "no
+ * context-free ask box" non-goal: the surface leads with what it already knows about
  * the tabs, and free text is a collapsed control beside these, not the entry
  * point. Adding a question is one row.
  *
@@ -89,6 +89,32 @@ export function suggestQuestions(recognitions: readonly Recognition[]): readonly
     out.push(Q_CONTRADICT, Q_AGREE);
   }
   return [...new Set(out)];
+}
+
+const PAGE_GENERAL = [
+  "What are the key points?",
+  "What should I know before acting on this?",
+] as const;
+
+/**
+ * The two questions the panel offers about the ONE page it is on, from what the
+ * page was recognised as. The panel's counterpart of `suggestQuestions` (which
+ * is about a SET of tabs): same rule — lead with what is already known, never
+ * an empty list — so an unrecognised page still gets the general pair.
+ */
+export function pageQuestions(recognition: Recognition | null): readonly [string, string] {
+  const kind = recognition?.ok === true ? recognition.kind : null;
+  switch (kind) {
+    case "pr":
+      return ["What does this change do?", "What could this change break?"];
+    case "issue":
+    case "incident":
+      return ["What is being asked here?", "What has already been tried?"];
+    case "build":
+      return ["What happened in this build?", "What changed since the last good run?"];
+    default:
+      return PAGE_GENERAL;
+  }
 }
 
 export type BriefSourceDecl = {

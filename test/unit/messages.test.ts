@@ -1,17 +1,26 @@
 import { describe, expect, it, test, vi } from "vitest";
+import { INCIDENT_RESPONSE, PREREVIEW_BRIEF } from "../../scripts/screenshots/gateway-fixtures.ts";
 import { BRIEF_CAPS } from "../../src/shared/brief.ts";
 import { DORA_RANGES, STATS_METRIC_IDS } from "../../src/shared/dora.ts";
+import { parseIncidentResponseBody } from "../../src/shared/incident.ts";
 import type { CueOpenRequest } from "../../src/shared/messages.ts";
 import {
   isAgentRunRequest,
   isAgentStateRequest,
   isAgentStateResponse,
+  isAskPageRequest,
+  isBriefPanelLatestRequest,
+  isBriefPanelStartRequest,
   isBriefStartRequest,
   isCaptureRequest,
   isCaptureResponse,
+  isCaptureResult,
   isClipLookupRequest,
   isClipLookupResponse,
+  isClipPdfRequest,
+  isClipPdfResponse,
   isClipRequest,
+  isClipResponse,
   isConnectionResponse,
   isConnectionStatusRequest,
   isCueOpenRequest,
@@ -24,6 +33,10 @@ import {
   isEgressWindowRequest,
   isEgressWindowSuccess,
   isFetchResponse,
+  isIncidentRequest,
+  isIncidentResponse,
+  isIncidentsHintDismissRequest,
+  isIncidentsHintDismissResponse,
   isLaneStateWith,
   isMetricsStatsRequest,
   isMetricsStatsResponse,
@@ -33,6 +46,10 @@ import {
   isPassageClearRequest,
   isPassageDropRequest,
   isPingMessage,
+  isPrereviewDismissRequest,
+  isPrereviewDismissResponse,
+  isPrereviewRequest,
+  isPrereviewResponse,
   isQueueListRequest,
   isQueueRemoveRequest,
   isQueueResponse,
@@ -49,10 +66,12 @@ import {
   isServiceBindRequest,
   isServiceBindResponse,
   isServiceUnbindRequest,
+  isTagHistoryClearRequest,
+  isTagHistoryClearResponse,
   isUnpairRequest,
   MAX_INTENT_TEXT,
 } from "../../src/shared/messages.ts";
-import { MAX_SERVICE_ID_LEN } from "../../src/shared/services.ts";
+import { MAX_BRANCH_LEN, MAX_SERVICE_ID_LEN } from "../../src/shared/services.ts";
 import { AGENT_LANES, LANE_RULES } from "../../src/shared/types.ts";
 
 describe("isPingMessage", () => {
@@ -98,8 +117,70 @@ describe("isCaptureResponse", () => {
     expect(isCaptureResponse({ kind: "capture", ok: false, reason: "url-changed" })).toBe(true);
   });
 
+  test("isCaptureResponse validates a preview's notices and keepsChars", () => {
+    const capture = {
+      url: "https://x.test/a",
+      title: "T",
+      mode: "article",
+      body: "b",
+      readableFound: true,
+    };
+    const base = { fields: [], excerpt: "b", bodyLength: 1, truncated: false };
+    const ok = (preview: unknown) =>
+      isCaptureResponse({ kind: "capture", ok: true, capture, preview });
+    expect(ok({ ...base, notices: ["a", "b"], keepsChars: 16384 })).toBe(true);
+    expect(ok({ ...base, notices: [] })).toBe(true);
+    expect(ok({ ...base, notices: ["a", 1] })).toBe(false);
+    expect(ok({ ...base, notices: "a" })).toBe(false);
+    expect(ok({ ...base, keepsChars: 0 })).toBe(false);
+    expect(ok({ ...base, keepsChars: 1.5 })).toBe(false);
+    expect(ok({ ...base, keepsChars: "16384" })).toBe(false);
+  });
+
   test("isCaptureResponse rejects a success arm with no capture", () => {
     expect(isCaptureResponse({ kind: "capture", ok: true, preview: null })).toBe(false);
+  });
+});
+
+describe("isCaptureResult", () => {
+  const capture = {
+    url: "https://x.test/a",
+    title: "T",
+    mode: "article",
+    body: "b",
+    readableFound: true,
+  };
+  test("accepts shape absent or one of the two values", () => {
+    expect(isCaptureResult(capture)).toBe(true);
+    expect(isCaptureResult({ ...capture, shape: "readable" })).toBe(true);
+    expect(isCaptureResult({ ...capture, shape: "full" })).toBe(true);
+  });
+  test("refuses a shape outside the closed set", () => {
+    expect(isCaptureResult({ ...capture, shape: "page" })).toBe(false);
+  });
+  test("accepts transcript absent or one of the two values", () => {
+    expect(isCaptureResult({ ...capture, transcript: "youtube" })).toBe(true);
+    expect(isCaptureResult({ ...capture, transcript: "track" })).toBe(true);
+  });
+  test("refuses a transcript outside the closed set", () => {
+    expect(isCaptureResult({ ...capture, transcript: "x" })).toBe(false);
+    expect(isCaptureResult({ ...capture, transcript: 1 })).toBe(false);
+  });
+  test("accepts fallback absent, main or page", () => {
+    expect(isCaptureResult({ ...capture, fallback: "main" })).toBe(true);
+    expect(isCaptureResult({ ...capture, fallback: "page" })).toBe(true);
+  });
+  test("refuses a fallback outside the closed set", () => {
+    expect(isCaptureResult({ ...capture, fallback: "body" })).toBe(false);
+    expect(isCaptureResult({ ...capture, fallback: 1 })).toBe(false);
+  });
+  test("refuses a result carrying both a fallback and a transcript", () => {
+    expect(isCaptureResult({ ...capture, fallback: "main", transcript: "track" })).toBe(false);
+    expect(isCaptureResult({ ...capture, fallback: "page", transcript: "youtube" })).toBe(false);
+  });
+  test("refuses a non-object", () => {
+    expect(isCaptureResult(null)).toBe(false);
+    expect(isCaptureResult("capture")).toBe(false);
   });
 });
 
@@ -186,6 +267,14 @@ describe("isClipRequest", () => {
         tags: [],
       }),
     ).toBe(false);
+  });
+  test("a capture carrying either shape passes; any other shape is refused", () => {
+    for (const shape of ["readable", "full"]) {
+      expect(isClipRequest({ kind: "clip", capture: { ...capture, shape }, tags: [] })).toBe(true);
+    }
+    for (const shape of ["FULL", "", 1, null]) {
+      expect(isClipRequest({ kind: "clip", capture: { ...capture, shape }, tags: [] })).toBe(false);
+    }
   });
   test("a string canonicalRejected that isn't a valid reason is refused", () => {
     expect(
@@ -487,6 +576,33 @@ describe("isResolveResponse", () => {
     }
   });
 
+  describe("a found item's optional branch", () => {
+    const withItem = (extra: Record<string, unknown>) => ({
+      kind: "resolve",
+      ok: true,
+      recognition,
+      outcome: {
+        kind: "found",
+        matchKind: "exact",
+        item: { id: "i", service: "s", type: "t", title: "T", url: null, modifiedAt: 5, ...extra },
+      },
+    });
+
+    it("accepts an item with a valid branch, and one without", () => {
+      expect(isResolveResponse(withItem({ branch: "feat/x" }))).toBe(true);
+      expect(isResolveResponse(withItem({ branch: "b".repeat(MAX_BRANCH_LEN) }))).toBe(true);
+      expect(isResolveResponse(withItem({}))).toBe(true);
+    });
+
+    it.each([
+      ["a number", 5],
+      ["an empty string", ""],
+      ["an over-long string", "b".repeat(MAX_BRANCH_LEN + 1)],
+    ])("rejects %s", (_label, branch) => {
+      expect(isResolveResponse(withItem({ branch }))).toBe(false);
+    });
+  });
+
   it("rejects an item missing modifiedAt, an unknown outcome kind, and a bad candidate", () => {
     for (const outcome of [
       {
@@ -651,6 +767,23 @@ describe("isFetchResponse", () => {
 });
 
 describe("agent-lane guards", () => {
+  // Like `term`, the ref must arrive already normalised: the boundary refuses,
+  // never repairs.
+  test("isAgentRunRequest and isAgentStateRequest accept only a normalised resourceRef", () => {
+    const run = (resourceRef: unknown) => ({
+      kind: "agent-run",
+      lane: "janitor",
+      pageUrl: "https://x/y",
+      resourceRef,
+    });
+    expect(isAgentRunRequest(run("i-0abc123"))).toBe(true);
+    expect(isAgentRunRequest(run(" i-0abc123"))).toBe(false);
+    expect(isAgentRunRequest(run("abc"))).toBe(false);
+    expect(isAgentRunRequest(run(42))).toBe(false);
+    expect(isAgentStateRequest({ ...run("i-0abc123"), kind: "agent-state" })).toBe(true);
+    expect(isAgentStateRequest({ ...run("my bucket"), kind: "agent-state" })).toBe(false);
+  });
+
   test("isAgentRunRequest accepts a well-formed request", () => {
     expect(isAgentRunRequest({ kind: "agent-run", lane: "impact", pageUrl: "https://x/y" })).toBe(
       true,
@@ -1172,6 +1305,24 @@ describe("isPassageClearRequest", () => {
   });
 });
 
+describe("tag-history-clear guards", () => {
+  test("the request is the bare kind", () => {
+    expect(isTagHistoryClearRequest({ kind: "tag-history-clear" })).toBe(true);
+    expect(isTagHistoryClearRequest({ kind: "passage-clear" })).toBe(false);
+    expect(isTagHistoryClearRequest(null)).toBe(false);
+  });
+
+  test("the response needs a boolean ok", () => {
+    expect(isTagHistoryClearResponse({ kind: "tag-history-clear", ok: true })).toBe(true);
+    expect(isTagHistoryClearResponse({ kind: "tag-history-clear", ok: false })).toBe(true);
+    expect(isTagHistoryClearResponse({ ok: true })).toBe(false);
+    expect(isTagHistoryClearResponse({ kind: "passage-clear", ok: true })).toBe(false);
+    expect(isTagHistoryClearResponse({ kind: "tag-history-clear", ok: "yes" })).toBe(false);
+    expect(isTagHistoryClearResponse({})).toBe(false);
+    expect(isTagHistoryClearResponse(undefined)).toBe(false);
+  });
+});
+
 describe("isLaneState guards the done arm's structured fields", () => {
   const base = { kind: "done", brief: "b" };
 
@@ -1241,25 +1392,16 @@ describe("C10 deploy messages", () => {
       }),
     ).toBe(false);
   });
-  test("an optional itemId is accepted, a non-string one is not", () => {
-    expect(
-      isDeployPreflightRequest({
-        kind: "deploy-preflight",
-        product: "github",
-        origin: ORIGIN,
-        scope: "acme/web",
-        itemId: "i1",
-      }),
-    ).toBe(true);
-    expect(
-      isDeployPreflightRequest({
-        kind: "deploy-preflight",
-        product: "github",
-        origin: ORIGIN,
-        scope: "acme/web",
-        itemId: 7,
-      }),
-    ).toBe(false);
+  test("an over-long targetRef still passes — the handler, not the guard, falls it back", () => {
+    const req = (targetRef: string) => ({
+      kind: "deploy-preflight",
+      product: "github",
+      origin: ORIGIN,
+      scope: "acme/web",
+      targetRef,
+    });
+    expect(isDeployPreflightRequest(req("b".repeat(MAX_BRANCH_LEN)))).toBe(true);
+    expect(isDeployPreflightRequest(req("b".repeat(MAX_BRANCH_LEN + 1)))).toBe(true);
   });
   test("an optional targetRef is accepted, a non-string one is not", () => {
     expect(
@@ -2174,12 +2316,23 @@ describe("isPaletteIntentRequest", () => {
     expect(isPaletteIntentRequest(req({ kind: "candidates" }))).toBe(true);
   });
 
-  test("accepts every page lane and no term lane", () => {
+  // A summoned lane is asked for from the palette by name, so it crosses as a
+  // `lane` intent; a term or resource lane's question is a selection and never does.
+  test("accepts every page and summoned lane, and no term or resource lane", () => {
     for (const lane of AGENT_LANES) {
+      const { input } = LANE_RULES[lane];
       expect(isPaletteIntentRequest(req({ kind: "lane", lane }))).toBe(
-        LANE_RULES[lane].input === "page",
+        input === "page" || input === "summoned",
       );
     }
+    expect(isPaletteIntentRequest(req({ kind: "lane", lane: "huddle" }))).toBe(true);
+    expect(isPaletteIntentRequest(req({ kind: "lane", lane: "janitor" }))).toBe(false);
+  });
+
+  test("accepts a still-used selection", () => {
+    expect(
+      isPaletteIntentRequest(req({ kind: "selection", text: "i-0abc123", intent: "still-used" })),
+    ).toBe(true);
   });
 
   test("rejects a lane outside AGENT_LANES, the term lane, and a missing lane", () => {
@@ -2198,7 +2351,7 @@ describe("isPaletteIntentRequest", () => {
     expect(isPaletteIntentRequest(sel(42))).toBe(false);
   });
 
-  test("rejects a selection whose intent is not define or related", () => {
+  test("rejects a selection whose intent is not define, related or still-used", () => {
     expect(isPaletteIntentRequest(req({ kind: "selection", text: "cache", intent: null }))).toBe(
       false,
     );
@@ -2225,5 +2378,378 @@ describe("isQuickClipRequest", () => {
     expect(isQuickClipRequest({ kind: "quick-clip" })).toBe(false);
     expect(isQuickClipRequest({ kind: "capture", mode: "article" })).toBe(false);
     expect(isQuickClipRequest(null)).toBe(false);
+  });
+});
+
+describe("isAskPageRequest", () => {
+  it("accepts the bare request, and one carrying fields it never reads", () => {
+    expect(isAskPageRequest({ kind: "ask-page" })).toBe(true);
+    expect(isAskPageRequest({ kind: "ask-page", tabId: 99 })).toBe(true);
+  });
+  it("rejects anything else", () => {
+    expect(isAskPageRequest({ kind: "palette-intent" })).toBe(false);
+    expect(isAskPageRequest(null)).toBe(false);
+    expect(isAskPageRequest("ask-page")).toBe(false);
+  });
+});
+
+describe("isBriefStartRequest — a tab pick's url", () => {
+  const start = (pick: unknown) =>
+    isBriefStartRequest({ kind: "brief-start", question: "q", picks: [pick], useIndex: false });
+
+  it("accepts a tab pick with and without a url", () => {
+    expect(start({ kind: "tab", id: 1 })).toBe(true);
+    expect(start({ kind: "tab", id: 1, url: "https://a.test/x" })).toBe(true);
+  });
+
+  it("rejects a tab pick whose url is unsafe or not a string", () => {
+    expect(start({ kind: "tab", id: 1, url: "data:x" })).toBe(false);
+    expect(start({ kind: "tab", id: 1, url: 7 })).toBe(false);
+  });
+});
+
+describe("isBriefPanelStartRequest", () => {
+  const ok = {
+    kind: "brief-panel-start",
+    question: "q",
+    useIndex: false,
+    pageUrl: "https://a.test/x",
+  };
+
+  it("accepts a well-formed request", () => {
+    expect(isBriefPanelStartRequest(ok)).toBe(true);
+  });
+
+  it("rejects a blank or over-long question", () => {
+    expect(isBriefPanelStartRequest({ ...ok, question: "  " })).toBe(false);
+    expect(
+      isBriefPanelStartRequest({ ...ok, question: "x".repeat(BRIEF_CAPS.maxQuestionChars + 1) }),
+    ).toBe(false);
+  });
+
+  it("requires useIndex as a real boolean", () => {
+    const { useIndex: _drop, ...noIndex } = ok;
+    expect(isBriefPanelStartRequest(noIndex)).toBe(false);
+    expect(isBriefPanelStartRequest({ ...ok, useIndex: "false" })).toBe(false);
+  });
+
+  it("requires a safe http pageUrl", () => {
+    const { pageUrl: _drop, ...noUrl } = ok;
+    expect(isBriefPanelStartRequest(noUrl)).toBe(false);
+    expect(isBriefPanelStartRequest({ ...ok, pageUrl: "javascript:alert(1)" })).toBe(false);
+  });
+});
+
+describe("isBriefPanelLatestRequest", () => {
+  it("accepts a safe pageUrl and rejects a bad one", () => {
+    expect(
+      isBriefPanelLatestRequest({ kind: "brief-panel-latest", pageUrl: "https://a.test/x" }),
+    ).toBe(true);
+    expect(isBriefPanelLatestRequest({ kind: "brief-panel-latest", pageUrl: "data:x" })).toBe(
+      false,
+    );
+    expect(isBriefPanelLatestRequest({ kind: "brief-panel-latest" })).toBe(false);
+  });
+});
+
+describe("N8.1 pre-review messages", () => {
+  const brief = JSON.parse(JSON.stringify(PREREVIEW_BRIEF)) as Record<string, unknown>;
+  const gap = { label: "laptop", required: "prereview", granted: ["clip"] };
+
+  it("isPrereviewRequest wants a non-empty, bounded pageUrl", () => {
+    expect(
+      isPrereviewRequest({ kind: "prereview", pageUrl: "https://github.com/a/b/pull/1" }),
+    ).toBe(true);
+    expect(isPrereviewRequest({ kind: "prereview", pageUrl: "" })).toBe(false);
+    expect(isPrereviewRequest({ kind: "prereview", pageUrl: 1 })).toBe(false);
+    expect(isPrereviewRequest({ kind: "prereview" })).toBe(false);
+    expect(
+      isPrereviewRequest({ kind: "prereview", pageUrl: `https://x/${"a".repeat(8192)}` }),
+    ).toBe(false);
+    expect(isPrereviewRequest({ kind: "prereview", pageUrl: "x".repeat(8192) })).toBe(true);
+    expect(isPrereviewRequest(null)).toBe(false);
+  });
+
+  it("isPrereviewDismissRequest / Response", () => {
+    expect(isPrereviewDismissRequest({ kind: "prereview-dismiss" })).toBe(true);
+    expect(isPrereviewDismissRequest({ kind: "prereview" })).toBe(false);
+    expect(isPrereviewDismissResponse({ kind: "prereview-dismiss", ok: true })).toBe(true);
+    expect(isPrereviewDismissResponse({ kind: "prereview-dismiss", ok: false })).toBe(true);
+    expect(isPrereviewDismissResponse({ kind: "prereview-dismiss", ok: "yes" })).toBe(false);
+    expect(isPrereviewDismissResponse({ kind: "prereview-dismiss" })).toBe(false);
+    expect(isPrereviewDismissResponse(null)).toBe(false);
+  });
+
+  it("accepts each well-formed response arm", () => {
+    expect(isPrereviewResponse({ kind: "prereview", ok: true, brief })).toBe(true);
+    expect(
+      isPrereviewResponse({
+        kind: "prereview",
+        ok: false,
+        reason: "unresolved",
+        miss: "ambiguous",
+      }),
+    ).toBe(true);
+    expect(
+      isPrereviewResponse({
+        kind: "prereview",
+        ok: false,
+        reason: "insufficient_scope",
+        dismissed: true,
+        scopeGap: gap,
+      }),
+    ).toBe(true);
+    expect(
+      isPrereviewResponse({
+        kind: "prereview",
+        ok: false,
+        reason: "insufficient_scope",
+        dismissed: false,
+      }),
+    ).toBe(true);
+    for (const reason of [
+      "not_a_pr_page",
+      "unpaired",
+      "unsupported",
+      "unauthorized",
+      "rate_limited",
+      "unreachable",
+      "timeout",
+      "server_error",
+      "malformed",
+    ]) {
+      expect(isPrereviewResponse({ kind: "prereview", ok: false, reason })).toBe(true);
+    }
+  });
+
+  it("rejects malformed responses", () => {
+    expect(isPrereviewResponse({ kind: "prereview", ok: false, reason: "nope" })).toBe(false);
+    expect(
+      isPrereviewResponse({ kind: "prereview", ok: false, reason: "unresolved", miss: "gone" }),
+    ).toBe(false);
+    expect(isPrereviewResponse({ kind: "prereview", ok: false, reason: "unresolved" })).toBe(false);
+    expect(
+      isPrereviewResponse({ kind: "prereview", ok: true, brief: { ...brief, agentVersion: 2 } }),
+    ).toBe(false);
+    expect(isPrereviewResponse({ kind: "prereview", ok: true })).toBe(false);
+    expect(
+      isPrereviewResponse({
+        kind: "prereview",
+        ok: false,
+        reason: "insufficient_scope",
+        dismissed: "yes",
+      }),
+    ).toBe(false);
+    expect(
+      isPrereviewResponse({ kind: "prereview", ok: false, reason: "insufficient_scope" }),
+    ).toBe(false);
+    expect(
+      isPrereviewResponse({
+        kind: "prereview",
+        ok: false,
+        reason: "insufficient_scope",
+        dismissed: true,
+        scopeGap: { label: "laptop", required: ["prereview"], granted: [] },
+      }),
+    ).toBe(false);
+    expect(isPrereviewResponse({ kind: "prereview", ok: "yes", reason: "timeout" })).toBe(false);
+    expect(isPrereviewResponse({ kind: "deploy-preflight", ok: false, reason: "timeout" })).toBe(
+      false,
+    );
+    expect(isPrereviewResponse(null)).toBe(false);
+  });
+});
+
+describe("N8.2 incident-record messages", () => {
+  // The VIEW crosses the message boundary, not the gateway's raw record.
+  const record = JSON.parse(JSON.stringify(parseIncidentResponseBody(INCIDENT_RESPONSE))) as Record<
+    string,
+    unknown
+  >;
+  const gap = { label: "laptop", required: "incidents", granted: ["clip"] };
+
+  it("isIncidentRequest wants a non-empty, bounded pageUrl", () => {
+    expect(
+      isIncidentRequest({ kind: "incident", pageUrl: "https://acmeco.pagerduty.com/incidents/P1" }),
+    ).toBe(true);
+    expect(isIncidentRequest({ kind: "incident", pageUrl: "" })).toBe(false);
+    expect(isIncidentRequest({ kind: "incident", pageUrl: 1 })).toBe(false);
+    expect(isIncidentRequest({ kind: "incident" })).toBe(false);
+    expect(isIncidentRequest({ kind: "incident", pageUrl: "x".repeat(8193) })).toBe(false);
+    expect(isIncidentRequest({ kind: "incident", pageUrl: "x".repeat(8192) })).toBe(true);
+    expect(isIncidentRequest({ kind: "prereview", pageUrl: "https://x/" })).toBe(false);
+    expect(isIncidentRequest(null)).toBe(false);
+  });
+
+  it("isIncidentsHintDismissRequest / Response", () => {
+    expect(isIncidentsHintDismissRequest({ kind: "incidents-hint-dismiss" })).toBe(true);
+    expect(isIncidentsHintDismissRequest({ kind: "prereview-dismiss" })).toBe(false);
+    expect(isIncidentsHintDismissResponse({ kind: "incidents-hint-dismiss", ok: true })).toBe(true);
+    expect(isIncidentsHintDismissResponse({ kind: "incidents-hint-dismiss", ok: false })).toBe(
+      true,
+    );
+    expect(isIncidentsHintDismissResponse({ kind: "incidents-hint-dismiss", ok: "yes" })).toBe(
+      false,
+    );
+    expect(isIncidentsHintDismissResponse({ kind: "incidents-hint-dismiss" })).toBe(false);
+    expect(isIncidentsHintDismissResponse(null)).toBe(false);
+  });
+
+  it("accepts each well-formed response arm", () => {
+    expect(isIncidentResponse({ kind: "incident", ok: true, record })).toBe(true);
+    for (const miss of ["not_indexed", "unresolvable_url", "not_a_trigger", "not_assembled"]) {
+      expect(isIncidentResponse({ kind: "incident", ok: false, reason: "miss", miss })).toBe(true);
+    }
+    expect(
+      isIncidentResponse({
+        kind: "incident",
+        ok: false,
+        reason: "insufficient_scope",
+        dismissed: true,
+        scopeGap: gap,
+      }),
+    ).toBe(true);
+    expect(
+      isIncidentResponse({
+        kind: "incident",
+        ok: false,
+        reason: "insufficient_scope",
+        dismissed: false,
+      }),
+    ).toBe(true);
+    for (const reason of [
+      "not_an_incident_page",
+      "unpaired",
+      "ambiguous",
+      "unsupported",
+      "unauthorized",
+      "rate_limited",
+      "unreachable",
+      "timeout",
+      "server_error",
+      "malformed",
+    ]) {
+      expect(isIncidentResponse({ kind: "incident", ok: false, reason })).toBe(true);
+    }
+  });
+
+  it("rejects malformed responses", () => {
+    expect(isIncidentResponse({ kind: "incident", ok: false, reason: "nope" })).toBe(false);
+    expect(isIncidentResponse({ kind: "incident", ok: false, reason: "not_a_pr_page" })).toBe(
+      false,
+    );
+    expect(isIncidentResponse({ kind: "incident", ok: false, reason: "miss", miss: "gone" })).toBe(
+      false,
+    );
+    expect(isIncidentResponse({ kind: "incident", ok: false, reason: "miss" })).toBe(false);
+    expect(
+      isIncidentResponse({ kind: "incident", ok: true, record: { ...record, status: "paused" } }),
+    ).toBe(false);
+    expect(isIncidentResponse({ kind: "incident", ok: true })).toBe(false);
+    expect(
+      isIncidentResponse({
+        kind: "incident",
+        ok: false,
+        reason: "insufficient_scope",
+        dismissed: "yes",
+      }),
+    ).toBe(false);
+    expect(isIncidentResponse({ kind: "incident", ok: false, reason: "insufficient_scope" })).toBe(
+      false,
+    );
+    expect(
+      isIncidentResponse({
+        kind: "incident",
+        ok: false,
+        reason: "insufficient_scope",
+        dismissed: true,
+        scopeGap: { label: "laptop", required: ["incidents"], granted: [] },
+      }),
+    ).toBe(false);
+    expect(isIncidentResponse({ kind: "incident", ok: "yes", reason: "timeout" })).toBe(false);
+    expect(isIncidentResponse({ kind: "prereview", ok: false, reason: "timeout" })).toBe(false);
+    expect(isIncidentResponse(null)).toBe(false);
+  });
+});
+
+describe("isClipResponse", () => {
+  test("accepts ok and failure shapes", () => {
+    expect(isClipResponse({ kind: "clip", ok: true, status: "created", bookmarked: false })).toBe(
+      true,
+    );
+    expect(isClipResponse({ kind: "clip", ok: false, reason: "unreachable", queued: true })).toBe(
+      true,
+    );
+  });
+  test("rejects other kinds and non-objects", () => {
+    expect(isClipResponse({ kind: "related" })).toBe(false);
+    expect(isClipResponse(null)).toBe(false);
+    expect(isClipResponse("clip")).toBe(false);
+  });
+  test.each([
+    ["no ok", { kind: "clip" }],
+    ["a non-boolean ok", { kind: "clip", ok: "true", status: "created", bookmarked: false }],
+    ["ok without a status", { kind: "clip", ok: true, bookmarked: false }],
+    ["ok with an unknown status", { kind: "clip", ok: true, status: "deleted", bookmarked: false }],
+    ["ok without bookmarked", { kind: "clip", ok: true, status: "created" }],
+    [
+      "ok with a non-boolean bookmarked",
+      { kind: "clip", ok: true, status: "created", bookmarked: 1 },
+    ],
+    ["failure without a reason", { kind: "clip", ok: false }],
+    ["failure with a non-string reason", { kind: "clip", ok: false, reason: 7 }],
+    [
+      "failure with a non-boolean queued",
+      { kind: "clip", ok: false, reason: "unreachable", queued: "yes" },
+    ],
+  ])("rejects %s", (_label, v) => {
+    expect(isClipResponse(v)).toBe(false);
+  });
+});
+
+describe("isClipPdfRequest", () => {
+  const ok = { kind: "clip-pdf", tabId: 4, expectedUrl: "https://a.test/x.pdf", tags: ["a"] };
+  test("accepts a well-formed request", () => {
+    expect(isClipPdfRequest(ok)).toBe(true);
+  });
+  test("rejects a bad kind, tabId, expectedUrl or tags", () => {
+    expect(isClipPdfRequest({ ...ok, kind: "clip" })).toBe(false);
+    expect(isClipPdfRequest({ ...ok, tabId: 1.5 })).toBe(false);
+    expect(isClipPdfRequest({ ...ok, tabId: "4" })).toBe(false);
+    expect(isClipPdfRequest({ ...ok, expectedUrl: 1 })).toBe(false);
+    expect(isClipPdfRequest({ ...ok, tags: [1] })).toBe(false);
+    expect(isClipPdfRequest({ ...ok, tags: "a" })).toBe(false);
+    expect(isClipPdfRequest(null)).toBe(false);
+  });
+});
+
+describe("isClipPdfResponse", () => {
+  const success = { status: "created", pages: 3, truncated: false };
+  const bookmark = { kind: "clip", ok: true, status: "created", bookmarked: true };
+  test("accepts success and failures (with optional bookmark and scopeGap)", () => {
+    expect(isClipPdfResponse({ kind: "clip-pdf", ok: true, success })).toBe(true);
+    expect(isClipPdfResponse({ kind: "clip-pdf", ok: false, reason: "busy" })).toBe(true);
+    expect(
+      isClipPdfResponse({
+        kind: "clip-pdf",
+        ok: false,
+        reason: "insufficient_scope",
+        bookmark,
+        scopeGap: { label: "L", required: "pdf", granted: ["clip"] },
+      }),
+    ).toBe(true);
+  });
+  test("rejects malformed members", () => {
+    expect(isClipPdfResponse({ kind: "clip-pdf", ok: true })).toBe(false);
+    expect(isClipPdfResponse({ kind: "clip-pdf", ok: true, success: { status: "x" } })).toBe(false);
+    expect(isClipPdfResponse({ kind: "clip-pdf", ok: false, reason: "nope" })).toBe(false);
+    expect(isClipPdfResponse({ kind: "clip-pdf", ok: false, reason: "busy", bookmark: {} })).toBe(
+      false,
+    );
+    expect(
+      isClipPdfResponse({ kind: "clip-pdf", ok: false, reason: "busy", scopeGap: { label: 1 } }),
+    ).toBe(false);
+    expect(isClipPdfResponse({ kind: "clip", ok: false, reason: "busy" })).toBe(false);
+    expect(isClipPdfResponse(undefined)).toBe(false);
   });
 });

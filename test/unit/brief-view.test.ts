@@ -2,9 +2,11 @@
 // test/unit/brief-view.test.ts
 import { beforeEach, describe, expect, it } from "vitest";
 import type { BriefState } from "../../src/background/brief-handlers.ts";
+import { briefFailureText, sourceReasonText } from "../../src/brief/brief-failure.ts";
 import {
   applyPickLimit,
   type ComposerModel,
+  renderBriefReport,
   renderComposer,
   renderState,
 } from "../../src/brief/brief-view.ts";
@@ -44,6 +46,30 @@ function done(over: Partial<Extract<BriefState, { kind: "done" }>> = {}): BriefS
 }
 
 describe("renderComposer", () => {
+  const ONE_TAB = {
+    named: [{ id: 1, url: "https://example.com/a", title: "A" }],
+    hiddenCount: 0,
+    questions: ["q"],
+    selected: new Set<string>(),
+    passages: [],
+    useIndex: false,
+  };
+
+  it("opens the custom-question box when asked to", () => {
+    renderComposer(root, { ...ONE_TAB, openCustom: true });
+    expect(root.querySelector<HTMLDetailsElement>(".brief__custom")?.open).toBe(true);
+    renderComposer(root, ONE_TAB);
+    expect(root.querySelector<HTMLDetailsElement>(".brief__custom")?.open).toBe(false);
+  });
+
+  it("renders a notice as status, not as an error", () => {
+    renderComposer(root, { ...ONE_TAB, notice: "x" });
+    const notice = root.querySelector(".brief__notice");
+    expect(notice?.textContent).toBe("x");
+    expect(notice?.getAttribute("role")).toBe("status");
+    expect(root.querySelector(".brief__error")).toBeNull();
+  });
+
   it("lists each named tab with a checkbox", () => {
     renderComposer(root, {
       named: [
@@ -243,9 +269,11 @@ describe("renderState", () => {
     expect(root.textContent?.trim()).not.toBe("");
   });
 
-  it("renders a failure with no hint as its reason alone", () => {
+  it("renders a failure with no hint as its plain-words reason alone", () => {
     renderState(root, { kind: "failed", id: "b1", reason: "unreachable" });
-    expect(root.querySelector(".brief__error")?.textContent).toBe("unreachable");
+    expect(root.querySelector(".brief__error")?.textContent).toBe(
+      briefFailureText("unreachable", "page"),
+    );
     expect(root.querySelector(".brief__note")).toBeNull();
   });
 
@@ -672,5 +700,47 @@ describe("composer index control", () => {
     // The cap is about sources the client declares and FEEDS. The index is neither.
     const root = renderComposerInto({ useIndex: true, selected: new Set(["tab:1"]) });
     expect(root.querySelector(".brief__count")?.textContent).toContain("1 of 20");
+  });
+});
+
+describe("renderBriefReport — the shared renderer (Phase 1.1)", () => {
+  it("renders banner, summary, findings, gaps and shortfall, with no Save when save is false", () => {
+    renderBriefReport(root, report, {
+      skipped: [{ title: "C", reason: "restricted" }],
+      truncated: ["A"],
+      save: false,
+    });
+    const text = root.textContent ?? "";
+    expect(root.querySelector(".brief__banner")).not.toBeNull();
+    expect(text).toContain("They disagree about retries.");
+    expect(text).toContain("A retries.");
+    expect(text).toContain("Only 2 of 3 sources were read.");
+    expect(text).toContain(sourceReasonText("restricted"));
+    expect(text).toContain("Shortened to fit: A.");
+    expect(root.querySelector("#save-brief")).toBeNull();
+  });
+
+  it("the page still renders Save, the saved line and a save error", () => {
+    renderState(root, done());
+    expect(root.querySelector("#save-brief")).not.toBeNull();
+    renderState(root, done({ saveError: "expired" }));
+    expect(root.querySelector(".brief__error")).not.toBeNull();
+    renderState(root, done({ savedItemId: "i1" }));
+    expect(root.textContent).toContain("Saved to your index.");
+  });
+
+  it("a failed state names each unread page through the plain-words reason", () => {
+    renderState(root, {
+      kind: "failed",
+      id: "b1",
+      reason: "no_sources_captured",
+      hint: "h",
+      skipped: [{ title: "C", reason: "empty" }],
+    });
+    const text = root.textContent ?? "";
+    expect(text).toContain(briefFailureText("no_sources_captured", "page"));
+    expect(text).toContain("h");
+    expect(text).toContain("C");
+    expect(text).toContain(sourceReasonText("empty"));
   });
 });

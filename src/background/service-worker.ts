@@ -12,6 +12,7 @@ import { addInstalledListener, addMessageListener } from "../browser/runtime.ts"
 import {
   deliverIntent,
   injectPanel,
+  probeContentType,
   runCapture,
   showCue,
   showPalette,
@@ -24,20 +25,27 @@ import {
   listCandidateTabs,
   openExtensionPage,
   type TabNavigation,
+  tabInfo,
   tabUrl,
 } from "../browser/tabs.ts";
 import { doraPagePath } from "../shared/dora.ts";
 import type { ItemUrlMap, LaneFindings } from "../shared/findings.ts";
 import { gapsOfBrief, laneFindingsFrom, synthesisFrom } from "../shared/findings-guards.ts";
+import { isObject } from "../shared/is-object.ts";
 import {
   type AgentStateResponse,
+  type ClipPdfRequest,
   type ClipRequest,
   type ClipResponse,
   isAgentRunRequest,
   isAgentStateRequest,
+  isAskPageRequest,
+  isBriefPanelLatestRequest,
+  isBriefPanelStartRequest,
   isBriefStartRequest,
   isCaptureRequest,
   isClipLookupRequest,
+  isClipPdfRequest,
   isClipRequest,
   isConnectionStatusRequest,
   isCueOpenRequest,
@@ -48,12 +56,16 @@ import {
   isEgressVerifyRequest,
   isEgressWindowRequest,
   isFetchRequest,
+  isIncidentRequest,
+  isIncidentsHintDismissRequest,
   isMetricsStatsRequest,
   isOpenDoraRequest,
   isPairRequest,
   isPaletteIntentRequest,
   isPassageClearRequest,
   isPassageDropRequest,
+  isPrereviewDismissRequest,
+  isPrereviewRequest,
   isQueueListRequest,
   isQueueRemoveRequest,
   isQueueRetryRequest,
@@ -65,11 +77,14 @@ import {
   isServiceBindingsListRequest,
   isServiceBindRequest,
   isServiceUnbindRequest,
+  isTagHistoryClearRequest,
   isUnpairRequest,
   type QueueResponse,
+  type TagHistoryClearResponse,
 } from "../shared/messages.ts";
-import type { PanelIntent } from "../shared/panel-host.ts";
+import type { PanelIntent, PanelSelection } from "../shared/panel-host.ts";
 import { removeGroup, removePassage } from "../shared/passage.ts";
+import { removeSameItem } from "../shared/queue.ts";
 import type { AgentError, AgentLane, LaneState, Recognition } from "../shared/types.ts";
 import {
   AGENT_RUN_CACHE_TTL_MS,
@@ -94,7 +109,14 @@ import {
   handleBriefTabs,
 } from "./brief-handlers.ts";
 import { appendLogEntry, clearLog, readLog, updateLogEntry } from "./brief-log-store.ts";
-import { clearBriefRuns, getBriefRun, listBriefRuns, putBriefRun } from "./brief-run-store.ts";
+import {
+  clearBriefRuns,
+  getBriefRun,
+  latestPanelRun,
+  listBriefRuns,
+  putBriefRun,
+} from "./brief-run-store.ts";
+import { getCaptureShape } from "./capture-shape-pref.ts";
 import { captureTab } from "./capture-tab.ts";
 import { getQueue, updateQueue } from "./clip-queue-store.ts";
 import {
@@ -155,18 +177,35 @@ import {
   handleUnpair,
 } from "./handlers.ts";
 import { type RawScopeGap, withLabel } from "./http-json.ts";
+import { getIncidentRecord } from "./incident-client.ts";
+import {
+  handleIncident,
+  handleIncidentsHintDismiss,
+  type IncidentDeps,
+} from "./incident-handlers.ts";
+import { isIncidentsHintDismissed, setIncidentsHintDismissed } from "./incidents-hint-pref.ts";
 import { itemIdsOf, resolveItemUrls } from "./item-urls.ts";
 import { menuAction, registerMenus } from "./menus.ts";
 import { getOrigins } from "./origin-store.ts";
 import { type OpenPaletteDeps, openPalette } from "./palette-open.ts";
 import { collectPassage, type PassageCollectDeps } from "./passage-collect.ts";
 import { getPassages, updatePassages } from "./passage-store.ts";
+import { postClipPdf } from "./pdf-client.ts";
+import { clipPdf, type PdfClipDeps } from "./pdf-clip.ts";
+import { postPrereview } from "./prereview-client.ts";
+import {
+  handlePrereview,
+  handlePrereviewDismiss,
+  type PrereviewDeps,
+} from "./prereview-handlers.ts";
+import { isPrereviewHintDismissed, setPrereviewHintDismissed } from "./prereview-pref.ts";
 import { isPreviewEnabled } from "./preview-pref.ts";
 import { type FlushDeps, flushQueue } from "./queue-flush.ts";
 import { type QuickClipDeps, quickClip } from "./quick-clip.ts";
 import { clearPause, getPauseUntil, setPauseUntil } from "./rate-limit-pause.ts";
 import { dropBinding, getBindings, putBinding } from "./service-binding-store.ts";
 import { singleFlight } from "./single-flight.ts";
+import { clearTagHistory, recordTags } from "./tag-history-store.ts";
 
 const FLUSH_ALARM = "flush-clip-queue";
 
@@ -199,7 +238,9 @@ const postClipPaced: FlushDeps["postClip"] = async (origin, token, payload) => {
   } else if (r.reason === "rate_limited") {
     await setPauseUntil(Date.now() + (r.retryAfterMs ?? 60_000)).catch(() => undefined);
   } else if (r.reason === "unauthorized") {
-    await markStale().catch(() => undefined);
+    // Only the pairing that sent the clip: a 401 landing after a re-pair is the
+    // old token's, and must not flag the new one.
+    await markStale({ origin, token }).catch(() => undefined);
   }
   return r;
 };
@@ -259,7 +300,13 @@ async function syncQueueState(): Promise<void> {
 
 // One clip pipeline for both entry points: the popup's `clip` message and the
 // quick-clip (context menu / hotkey) route go through the same handler deps.
-const clipDeps = { getConnection, postClip: postClipPaced, updateQueue, nowMs: () => Date.now() };
+const clipDeps = {
+  getConnection,
+  postClip: postClipPaced,
+  updateQueue,
+  recordTags,
+  nowMs: () => Date.now(),
+};
 
 /**
  * The reconcile that follows a clip, shared by both entry points for the reason
@@ -291,6 +338,60 @@ async function reconcileAfterClip(res: ClipResponse | undefined): Promise<void> 
       await ensureAlarm(FLUSH_ALARM, 1).catch(() => undefined);
     }
   }
+}
+
+/**
+ * `postClipPdf`, noted the way `postClipPaced` notes `postClip`: a 401 marks the
+ * pairing stale on EVERY path (the hotkey's included, which never passes through
+ * `wrapRespond`) and a 200 records the success — each on the pairing the request
+ * was sent with only, so a reply that lands after a re-pair marks nothing. A
+ * storage failure never fails the clip; the PDF post has no rate-limit pause and
+ * no queue to feed.
+ */
+const postClipPdfTracked: PdfClipDeps["postClipPdf"] = async (origin, token, body) => {
+  const r = await postClipPdf(origin, token, body);
+  if (r.ok) {
+    await markClipSuccess(Date.now(), { origin, token }).catch(() => undefined);
+    // A bookmark of this page still waiting in the queue would replay over the
+    // text just saved (both key the same item): drop it, then repaint the badge.
+    await updateQueue((q) => removeSameItem(q, body.url))
+      .then(syncQueueState)
+      .catch(() => undefined);
+  } else if (r.reason === "unauthorized") {
+    await markStale({ origin, token }).catch(() => undefined);
+  }
+  return r;
+};
+
+/**
+ * The PDF clip's deps. Its `clip` is the bookmark fallback, and takes the same
+ * steps `clipThenReply` does: note a success, then reconcile the badge and the
+ * flush alarm (a bookmark that queued needs its wakeup) — in a `finally`, as the
+ * reconcile never rejects and a rejected clip still syncs.
+ */
+function pdfClipDeps(rememberTags: boolean): PdfClipDeps {
+  return {
+    getConnection,
+    recordTags,
+    tabInfo,
+    postClipPdf: postClipPdfTracked,
+    clip: async (req) => {
+      let res: ClipResponse | undefined;
+      try {
+        // Pinned to one read of the pairing, so the success is noted on the
+        // pairing the bookmark was sent with and never on one paired since.
+        const conn = await getConnection();
+        res = await handleClip({ ...clipDeps, getConnection: async () => conn }, req, rememberTags);
+        if (res.ok && conn !== null) {
+          markClipSuccess(Date.now(), conn).catch(() => undefined);
+        }
+        return res;
+      } finally {
+        await reconcileAfterClip(res);
+      }
+    },
+    nowMs: () => Date.now(),
+  };
 }
 
 // The pure handlers work with a domain-shaped run (no `expiresAtMs`); this is the
@@ -652,8 +753,15 @@ const briefDeps: BriefDeps = {
   now: () => Date.now(),
   listTabs: listCandidateTabs,
   origins: getOrigins,
+  // ALWAYS readable, never the remembered clip shape: a brief (and the panel's
+  // Ask, which spreads these deps) reads a page's article, not its chrome.
+  // Non-interactive: a brief reads tabs the user is not looking at, so it never
+  // clicks a page's transcript button or switches a caption track. The panel's
+  // Ask overrides this — see `panelBriefDeps`.
   capture: (tabId, expectedUrl) =>
-    captureTab({ tabUrl, runCapture }, tabId, "article", expectedUrl),
+    captureTab({ tabUrl, runCapture }, tabId, "article", expectedUrl, "readable", {
+      interactive: false,
+    }),
   passages: getPassages,
   // BY IDENTITY: each fed passage is dropped by the instant it was captured,
   // through the same `removePassage` the composer's per-passage remove uses.
@@ -687,6 +795,34 @@ const briefDeps: BriefDeps = {
   onState: (state) => {
     broadcastBriefState(state);
   },
+  pairingGeneration: () => pairingGeneration,
+};
+
+/**
+ * The brief engine as the in-page panel drives it (Phase 1.1).
+ *
+ * Three differences from `briefDeps`, all load-bearing. Its capture is
+ * interactive (see there). Every write is stamped `surface: "panel"`, so the tick and the alarm's resume know the run is the
+ * panel's. And `onState` NEVER broadcasts: a `brief-state` broadcast lands on
+ * an open brief page, which would replace what it shows with the panel's run.
+ * It only starts the poll loop — the one thing `broadcastBriefState` did that
+ * a panel run still needs. The panel polls `brief-state` itself.
+ */
+const panelBriefDeps: BriefDeps = {
+  ...briefDeps,
+  // Interactive, unlike a brief: the user asked from the tab they are looking
+  // at, so its transcript may be opened (and closed again) for the answer.
+  capture: (tabId, expectedUrl) =>
+    captureTab({ tabUrl, runCapture }, tabId, "article", expectedUrl, "readable"),
+  store: {
+    get: getBriefRun,
+    put: (run, nowMs) => putBriefRun({ ...run, surface: "panel" }, nowMs),
+  },
+  onState: (state) => {
+    if (state.kind === "running") {
+      startBriefPollLoop(state.id);
+    }
+  },
 };
 
 /**
@@ -713,13 +849,30 @@ function scheduleBriefPoll(id: string, delayMs: number, generation: number): voi
 
 /** One poll, then either reschedule or stop. Honours `pairingGeneration` for the
  *  same reason `tickAgentPoll` does: a poll that outlives its pairing must write
- *  nothing, not even a terminal state. */
+ *  nothing, not even a terminal state.
+ *
+ *  The stored run is read FIRST, to learn whose run it is: a panel run is polled
+ *  under `panelBriefDeps` and never broadcast (see there). A run that is gone is
+ *  dropped without a poll or a broadcast. And an `idle` answer — the run vanished
+ *  between this read and the handler's own — is never broadcast either: it would
+ *  blank whatever an open brief page is showing. */
 async function tickBriefPoll(id: string, delayMs: number, generation: number): Promise<void> {
   if (pairingChangedSince(generation)) {
     activeBriefPolls.delete(id);
     return;
   }
-  const state = await handleBriefPoll(briefDeps, id);
+  const stored = await getBriefRun(id, Date.now());
+  if (pairingChangedSince(generation)) {
+    activeBriefPolls.delete(id);
+    return;
+  }
+  if (stored === null) {
+    activeBriefPolls.delete(id);
+    await disarmBriefAlarmIfIdle();
+    return;
+  }
+  const isPanel = stored.surface === "panel";
+  const state = await handleBriefPoll(isPanel ? panelBriefDeps : briefDeps, id);
   if (pairingChangedSince(generation)) {
     activeBriefPolls.delete(id);
     return;
@@ -729,7 +882,9 @@ async function tickBriefPoll(id: string, delayMs: number, generation: number): P
     return;
   }
   activeBriefPolls.delete(id);
-  chrome.runtime.sendMessage({ kind: "brief-state", state }).catch(() => undefined);
+  if (!isPanel && state.kind !== "idle") {
+    chrome.runtime.sendMessage({ kind: "brief-state", state }).catch(() => undefined);
+  }
   await disarmBriefAlarmIfIdle();
 }
 
@@ -795,6 +950,29 @@ const deployDeps: DeployDeps = {
   putBinding,
   dropBinding,
   resolveService: fetchServiceResolution,
+  doFetch: fetch,
+};
+
+// The pre-review read (N8.1): a bearer call under the `prereview` scope, so the
+// whole connection is injected, plus the configured origins the handler
+// re-recognises the page against.
+const prereviewDeps: PrereviewDeps = {
+  getConnection,
+  getOrigins,
+  isHintDismissed: isPrereviewHintDismissed,
+  setHintDismissed: setPrereviewHintDismissed,
+  post: postPrereview,
+  doFetch: fetch,
+};
+
+// The incident-record read (N8.2): a bearer call under the `incidents` scope,
+// the same shape as `prereviewDeps` above.
+const incidentDeps: IncidentDeps = {
+  getConnection,
+  getOrigins,
+  isHintDismissed: isIncidentsHintDismissed,
+  setHintDismissed: setIncidentsHintDismissed,
+  get: getIncidentRecord,
   doFetch: fetch,
 };
 
@@ -864,9 +1042,9 @@ function isBriefMessage(v: unknown): v is BriefMessage {
  * Fan-out for the six brief message kinds.
  *
  * A separate function, not six branches in the router: the router already carries
- * many branches, and has since been split into seven order-preserving slices
+ * many branches, and has since been split into nine order-preserving slices
  * (`routeCapturePair` / `routeIndexReads` / `routeQueueAndConnection` /
- * `routeDeploy` / `routeDora` / `routePalette` / `routeSubRouters`) to stay under Sonar's cognitive-complexity cap
+ * `routeDeploy` / `routePrereview` / `routeIncident` / `routeDora` / `routePalette` / `routeSubRouters`) to stay under Sonar's cognitive-complexity cap
  * (S3776, 15) — having earlier needed `openPanelForCue` extracted for the same reason.
  */
 async function routeBriefMessage(message: BriefMessage): Promise<unknown> {
@@ -951,6 +1129,7 @@ async function routePassageMessage(message: PassageMessage): Promise<{ ok: boole
 const quickClipDeps: QuickClipDeps = {
   activeTab,
   runCapture,
+  captureShape: getCaptureShape,
   // The badge sync runs AFTER the response is settled, never gating it: the clip may
   // have enqueued (keep the count fresh), but a storage failure while syncing must
   // not turn a successful clip into a silent no-toast — `reconcileAfterClip` never
@@ -961,12 +1140,17 @@ const quickClipDeps: QuickClipDeps = {
   clip: async (req) => {
     let res: ClipResponse | undefined;
     try {
-      res = await handleClip(clipDeps, req);
+      // `false`: a quick clip sends no tags, and nothing it sends is the user's typing.
+      res = await handleClip(clipDeps, req, false);
       return res;
     } finally {
       await reconcileAfterClip(res);
     }
   },
+  tabInfo,
+  probe: probeContentType,
+  // Tags are the popup's; a hotkey sends none and remembers none.
+  clipPdf: (tabId, expectedUrl) => clipPdf(pdfClipDeps(false), tabId, [], false, expectedUrl),
   showFeedback: (tabId, state, restricted) =>
     showFeedback(
       { showToast, setBadgeText, restoreBadge: syncQueueState },
@@ -1041,8 +1225,15 @@ function openPanel(tabId?: number): void {
     .catch(() => undefined);
 }
 
+/** Which panel intent each selection menu entry sends. */
+const SELECTION_MENU_INTENT = {
+  "define-selection": "define",
+  "related-to-selection": "related",
+  "still-used-selection": "still-used",
+} as const satisfies Record<string, PanelSelection["intent"]>;
+
 /**
- * The two selection entries: hand the selected text to the panel in the clicked
+ * The three selection lane entries: hand the selected text to the panel in the clicked
  * tab, opening one if none is there (`deliverIntent` is what keeps that from
  * toggling an open panel shut).
  *
@@ -1056,8 +1247,9 @@ function openPanel(tabId?: number): void {
  * surprise, and the panel's own mount-time snapshot is a better guess than a
  * request built on nothing.
  */
+
 function handleSelectionMenu(
-  action: "define-selection" | "related-to-selection",
+  action: "define-selection" | "related-to-selection" | "still-used-selection",
   tabId: number | undefined,
   selectionText: string | undefined,
 ): void {
@@ -1068,7 +1260,7 @@ function handleSelectionMenu(
     openPanel(tabId);
     return;
   }
-  const intent = action === "define-selection" ? "define" : "related";
+  const intent = SELECTION_MENU_INTENT[action];
   deliverIntent(tabId, { kind: "selection", text: selectionText, intent }).catch(() => undefined);
 }
 
@@ -1094,13 +1286,14 @@ addMenuClickListener((menuItemId, tabId, selectionText) => {
       openPanel(tabId);
       return;
     case "clip-article":
-      quickClip(quickClipDeps, "article", tabId).catch(() => undefined);
+      quickClip(quickClipDeps, "article", tabId, true).catch(() => undefined);
       return;
     case "clip-selection":
-      quickClip(quickClipDeps, "selection", tabId).catch(() => undefined);
+      quickClip(quickClipDeps, "selection", tabId, true).catch(() => undefined);
       return;
     case "define-selection":
     case "related-to-selection":
+    case "still-used-selection":
       handleSelectionMenu(action, tabId, selectionText);
       return;
     case "add-passage":
@@ -1130,7 +1323,7 @@ addMenuClickListener((menuItemId, tabId, selectionText) => {
  * act on.
  *
  * Lives outside the message listener rather than inline: the listener is a flat
- * router (now seven order-preserving slices carrying many branches between
+ * router (now nine order-preserving slices carrying many branches between
  * them), and a nested `if` inside one of them costs more cognitive complexity
  * than the branch itself (SonarCloud S3776, which this pushed to 16 against a
  * threshold of 15). The router routes; this decides.
@@ -1173,11 +1366,16 @@ function openPanelForCue(tabId: number | undefined): void {
  * Checked in ONE place rather than hooked into each handler: every route that can
  * 401 already reports it the same way, so a single wrap around `respond` cannot
  * drift, and adding a route later gets the behaviour for free.
+ *
+ * Except `clip-pdf`: `postClipPdfTracked` has already noted its 401 against the
+ * pairing the request was sent with, and an unpinned mark here would flag a
+ * pairing made while the PDF was downloading.
  */
 function carriesUnauthorized(res: unknown): boolean {
   return (
     typeof res === "object" &&
     res !== null &&
+    (res as { kind?: unknown }).kind !== "clip-pdf" &&
     (res as { reason?: unknown }).reason === "unauthorized"
   );
 }
@@ -1185,8 +1383,12 @@ function carriesUnauthorized(res: unknown): boolean {
 /** The reply callback every route is handed — the wrapped one, never `rawRespond`. */
 type Respond = (res: unknown) => void;
 
-/** What the runtime seam knows about the sender: the tab id, when there is one. */
-type SenderInfo = { readonly tabId?: number };
+/**
+ * What the runtime seam knows about the sender: the tab id, when there is one,
+ * and whether it is one of the extension's own pages (by URL — Options sits in a
+ * tab, so a tab id cannot tell).
+ */
+type SenderInfo = { readonly tabId?: number; readonly isExtensionPage: boolean };
 
 /**
  * `null` when a route does not recognise the message, so the next one gets a
@@ -1236,7 +1438,7 @@ function replyAfterQueueSync(mutation: Promise<QueueResponse>, respond: Respond)
 }
 
 /**
- * The router is split into five in ORDER-PRESERVING slices, not for tidiness:
+ * The router is split into ORDER-PRESERVING slices, not for tidiness:
  * one function carrying every branch is past S3776's cognitive-complexity cap,
  * and a message must still meet the same guards in the same sequence, because
  * the guards are not disjoint by construction — only by the order they run in.
@@ -1252,7 +1454,9 @@ function routeCapturePair(message: unknown, respond: Respond, sender: SenderInfo
     }
     handleCapture(
       {
-        captureTab: (id, expected) => captureTab({ tabUrl, runCapture }, id, "article", expected),
+        captureTab: (id, expected, shape) =>
+          captureTab({ tabUrl, runCapture }, id, "article", expected, shape),
+        captureShape: getCaptureShape,
         previewEnabled: isPreviewEnabled,
         now: () => Date.now(),
       },
@@ -1282,12 +1486,56 @@ function routeCapturePair(message: unknown, respond: Respond, sender: SenderInfo
     return true;
   }
   if (isClipRequest(message)) {
-    clipThenReply(message, respond).catch(() => {
+    // Only the extension's own pages (the popup) add to the tag history; a
+    // content script's `clip` is posted but its tags are never remembered.
+    clipThenReply(message, respond, sender.isExtensionPage).catch(() => {
       respond({ kind: "clip", ok: false, reason: "server_error" });
     });
     return true;
   }
+  if (isTagHistoryClearRequest(message)) {
+    clearTagHistoryThenReply(respond, sender);
+    return true;
+  }
+  if (isClipPdfRequest(message)) {
+    return clipPdfThenReply(message, respond, sender);
+  }
   return null;
+}
+
+/**
+ * The `clip-pdf` route, for the extension's own pages only: a content script's
+ * request gets no reply and causes no work (`false`). Otherwise the PDF path runs
+ * with the popup's tags remembered, and a rejection answers `server_error`.
+ */
+function clipPdfThenReply(message: ClipPdfRequest, respond: Respond, sender: SenderInfo): boolean {
+  if (!sender.isExtensionPage) {
+    return false;
+  }
+  clipPdf(pdfClipDeps(true), message.tabId, message.tags, true, message.expectedUrl)
+    .then(respond)
+    .catch(() => {
+      respond({ kind: "clip-pdf", ok: false, reason: "server_error" });
+    });
+  return true;
+}
+
+/**
+ * Forget the tag history — Options' button. Refused unless the sender is one of
+ * the extension's own pages, so a web page cannot wipe it. Answers `{ ok }`.
+ */
+function clearTagHistoryThenReply(respond: Respond, sender: SenderInfo): void {
+  const reply = (ok: boolean): void => {
+    respond({ kind: "tag-history-clear", ok } satisfies TagHistoryClearResponse);
+  };
+  if (!sender.isExtensionPage) {
+    reply(false);
+    return;
+  }
+  clearTagHistory().then(
+    () => reply(true),
+    () => reply(false),
+  );
 }
 
 /**
@@ -1300,8 +1548,12 @@ function routeCapturePair(message: unknown, respond: Respond, sender: SenderInfo
  * answer must not wait on that storage write, and its `.catch` is what keeps a
  * failed write from surfacing as an unhandled rejection.
  */
-async function clipThenReply(message: ClipRequest, respond: Respond): Promise<void> {
-  const res = await handleClip(clipDeps, message);
+async function clipThenReply(
+  message: ClipRequest,
+  respond: Respond,
+  rememberTags: boolean,
+): Promise<void> {
+  const res = await handleClip(clipDeps, message, rememberTags);
   if (res.ok) {
     markClipSuccess(Date.now()).catch(() => undefined);
   }
@@ -1520,7 +1772,117 @@ function routeDora(message: unknown, respond: Respond): Routed {
   return null;
 }
 
+/**
+ * The pre-review section's two kinds (N8.1). A slice of its own rather than
+ * more arms on `routeDeploy`, which sits near Sonar's cognitive-complexity
+ * ceiling (S3776, 15).
+ */
+function routePrereview(message: unknown, respond: Respond): Routed {
+  if (isPrereviewRequest(message)) {
+    handlePrereview(message, prereviewDeps)
+      .then(respond)
+      .catch(() => {
+        respond({ kind: "prereview", ok: false, reason: "server_error" });
+      });
+    return true;
+  }
+  if (isPrereviewDismissRequest(message)) {
+    // No `.catch`: `handlePrereviewDismiss` never rejects — it folds a failed
+    // write into `ok: false` itself, so a catch arm here could never run.
+    void handlePrereviewDismiss(prereviewDeps).then(respond);
+    return true;
+  }
+  return null;
+}
+
+/**
+ * The incident-record section's two kinds (N8.2). Its own slice, like
+ * `routePrereview`, rather than more arms on a slice near Sonar's
+ * cognitive-complexity ceiling (S3776, 15).
+ */
+function routeIncident(message: unknown, respond: Respond): Routed {
+  if (isIncidentRequest(message)) {
+    handleIncident(message, incidentDeps)
+      .then(respond)
+      .catch(() => {
+        respond({ kind: "incident", ok: false, reason: "server_error" });
+      });
+    return true;
+  }
+  if (isIncidentsHintDismissRequest(message)) {
+    // No `.catch`: `handleIncidentsHintDismiss` never rejects.
+    void handleIncidentsHintDismiss(incidentDeps).then(respond);
+    return true;
+  }
+  return null;
+}
+
+/**
+ * The panel's two brief kinds (Phase 1.1). `null` for anything else.
+ *
+ * The tab is `sender.tabId` — never a payload field — so a content script can
+ * only ever ask about its own tab, and only while that tab is still on the page
+ * the panel is pinned to.
+ */
+function routeBriefPanel(message: unknown, sender: SenderInfo): Promise<unknown> | null {
+  if (isObject(message) && message["kind"] === "brief-panel-start") {
+    return startPanelBrief(message, sender);
+  }
+  if (isObject(message) && message["kind"] === "brief-panel-latest") {
+    return latestForSender(message, sender);
+  }
+  return null;
+}
+
+/**
+ * Bound to the sender tab like the start is: the payload's `pageUrl` must be the
+ * page that tab is on now, so a content script can only read back an answer
+ * about its own page — never another page's, by naming its URL.
+ */
+async function latestForSender(message: unknown, sender: SenderInfo): Promise<unknown> {
+  if (!isBriefPanelLatestRequest(message) || sender.tabId === undefined) {
+    return { run: null };
+  }
+  const url = await tabUrl(sender.tabId);
+  if (url !== message.pageUrl) {
+    return { run: null };
+  }
+  return { run: await latestPanelRun(url, Date.now()) };
+}
+
+async function startPanelBrief(message: unknown, sender: SenderInfo): Promise<BriefState> {
+  if (!isBriefPanelStartRequest(message)) {
+    return { kind: "failed", reason: "invalid_request" };
+  }
+  const tabId = sender.tabId;
+  if (tabId === undefined) {
+    return { kind: "failed", reason: "no_sources" };
+  }
+  const url = await tabUrl(tabId);
+  if (url === null) {
+    return { kind: "failed", reason: "no_sources" };
+  }
+  if (url !== message.pageUrl) {
+    return { kind: "failed", reason: "url-changed" };
+  }
+  return handleBriefStart(panelBriefDeps, {
+    kind: "brief-start",
+    question: message.question,
+    useIndex: message.useIndex,
+    picks: [{ kind: "tab", id: tabId, url: message.pageUrl }],
+  });
+}
+
 function routeSubRouters(message: unknown, respond: Respond, sender: SenderInfo): Routed {
+  // BEFORE the brief branch: `isBriefMessage` matches on a `brief-` prefix, so
+  // it would swallow `brief-panel-*` and answer `unknown_brief_message`.
+  const panel = routeBriefPanel(message, sender);
+  if (panel !== null) {
+    panel.then(respond).catch(() => {
+      respond({ kind: "failed", reason: "server_error" });
+    });
+    return true;
+  }
   // ONE branch for the three ledger reads, same shape and same reason as the
   // brief branch below.
   if (isEgressMessage(message)) {
@@ -1571,8 +1933,8 @@ function routeSubRouters(message: unknown, respond: Respond, sender: SenderInfo)
 }
 
 /**
- * The in-page palette's two messages. Neither replies (`false`, like `cue-open`),
- * and both act on `sender.tabId` ONLY — the browser's word for which tab spoke,
+ * The in-page palette's three messages. None replies (`false`, like `cue-open`),
+ * and all act on `sender.tabId` ONLY — the browser's word for which tab spoke,
  * never a field of the message — and are dropped when it is absent.
  *
  * `isPanelIntent` passes the caller's object through, extra keys and all, so the
@@ -1580,6 +1942,17 @@ function routeSubRouters(message: unknown, respond: Respond, sender: SenderInfo)
  * `executeScript`'s `args` is exactly the closed shape and nothing else.
  */
 function routePalette(message: unknown, sender: SenderInfo): Routed {
+  if (isAskPageRequest(message)) {
+    // The tab is the sender's, never a field of the message. Opening the brief
+    // page needs no page access: the palette's keyboard command granted
+    // activeTab for this tab, which makes it a readable brief source until it
+    // navigates or closes.
+    const tabId = sender.tabId;
+    if (tabId !== undefined) {
+      openExtensionPage(`brief.html?tab=${tabId}`);
+    }
+    return false;
+  }
   if (isPaletteIntentRequest(message)) {
     const tabId = sender.tabId;
     if (tabId !== undefined) {
@@ -1590,7 +1963,8 @@ function routePalette(message: unknown, sender: SenderInfo): Routed {
   if (isQuickClipRequest(message)) {
     const tabId = sender.tabId;
     if (tabId !== undefined) {
-      quickClip(quickClipDeps, message.mode, tabId).catch(() => undefined);
+      // `false`: the sender is a content script, which never reaches the PDF path.
+      quickClip(quickClipDeps, message.mode, tabId, false).catch(() => undefined);
     }
     return false;
   }
@@ -1621,6 +1995,8 @@ addMessageListener((message, rawRespond, sender) => {
     routeIndexReads(message, respond, sender) ??
     routeQueueAndConnection(message, respond) ??
     routeDeploy(message, respond) ??
+    routePrereview(message, respond) ??
+    routeIncident(message, respond) ??
     routeDora(message, respond) ??
     routePalette(message, sender) ??
     routeSubRouters(message, respond, sender) ??
@@ -1636,11 +2012,11 @@ addCommandListener((command) => {
     return;
   }
   if (command === "clip-page") {
-    quickClip(quickClipDeps, "article").catch(() => undefined);
+    quickClip(quickClipDeps, "article", undefined, true).catch(() => undefined);
     return;
   }
   if (command === "clip-selection") {
-    quickClip(quickClipDeps, "selection").catch(() => undefined);
+    quickClip(quickClipDeps, "selection", undefined, true).catch(() => undefined);
     return;
   }
   if (command === "open_palette") {

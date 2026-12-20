@@ -136,20 +136,26 @@ export const GATEWAY_PATHS = {
    */
   servicesResolve: "/v1/services/resolve",
   /**
-   * BASE, not a complete path: callers append `/${encodeURIComponent(id)}`.
-   * Same treatment as `agents` / `agentRuns` above — a static map cannot express
-   * a path parameter, and a second map is what the resolve slice existed to
-   * delete.
-   *
-   * Returns the FULL row including `body`. Only the caller in the background
-   * worker may read it, and only `metadata.branch` may cross into a page.
-   *
-   * Public until gateway v10.0.0, which put it behind the `data` scope. This
-   * client still sends no token, so only an older gateway answers it; a newer
-   * one's 401 lands on the `target_ref` ladder's next rung, and the verdict says
-   * so (`RefBasis`).
+   * `POST /v1/prereview` body `{ url }` — the pre-review brief for a PR the
+   * index holds. Its own `prereview` scope, NOT `agents`: the brief quotes the
+   * owner's own review text. Route presence is the capability signal (a 404
+   * without the `unresolved` body is an old gateway); no version floor.
    */
-  items: "/v1/items",
+  prereview: "/v1/prereview",
+  /**
+   * `GET /v1/incidents?url=<resolveUrl>` — the assembled incident record for a
+   * trigger page the index holds (N8.2). Its own `incidents` scope, NOT `data`:
+   * a 403 requiring `data` is a gateway older than the scope, never a prompt.
+   * Route presence is the capability signal; no version floor.
+   */
+  incidents: "/v1/incidents",
+  /**
+   * `POST /v1/clips/pdf` body `{ url, title?, tags?, capturedAt }` — the gateway
+   * downloads the PDF and saves its text. Its own `pdf` scope, not in
+   * `LEGACY_SCOPES`, so every browser lacks it until the owner adds it. Route
+   * presence is the capability signal (a 404 is an older gateway); no version floor.
+   */
+  clipsPdf: "/v1/clips/pdf",
 } as const;
 
 export type GatewayEndpoint = keyof typeof GATEWAY_PATHS;

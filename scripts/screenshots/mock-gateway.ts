@@ -1,7 +1,9 @@
 // Loopback mock of the Nimbus gateway's locked endpoints, plus a sample
 // article page to inject the related panel into. Dev/CI fixture only — never
 // bundled into dist/. Run directly: `bun run mock-gateway`.
+import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GATEWAY_PATHS } from "../../src/shared/gateway.ts";
 import { AGENT_LANES } from "../../src/shared/types.ts";
@@ -20,7 +22,6 @@ import {
   type FedBriefSource,
   type FedClip,
   INDEX_BRIEF_REPORT,
-  ITEM_WITH_BRANCH,
   PAIR_CONFIRM,
   PREFLIGHT_OK,
   PREFLIGHT_UNKNOWN_SERVICE,
@@ -50,6 +51,11 @@ export const DEFAULT_PORT = 8765;
  * The same reasoning governs `og:image` below: it is relative for the same
  * ephemeral-port reason, and it is what gives `test/e2e/metadata.e2e.ts` an
  * absolutise path to assert on in a real browser.
+ *
+ * Its paragraphs are long enough for `isProbablyReaderable` to call it an
+ * article, so a readable clip of it is Readability's article — two short
+ * paragraphs alone would not be, and would be clipped as the page's text (see
+ * docs/architecture.md, "Hard pages").
  */
 function samplePage(canonicalHref: string): string {
   return `<!doctype html>
@@ -70,6 +76,10 @@ function samplePage(canonicalHref: string): string {
   panel has a real article context to render against.</p>
   <p>The extension reads the page title and canonical URL, asks the local Nimbus
   gateway for related items, and shows them in an on-demand side panel.</p>
+  <p>Because the primary copy lives on the device, the network becomes an
+  optimisation rather than a dependency: reading, searching and editing all keep
+  working on a train or in a basement, and a sync engine reconciles the copies
+  later, merging the rare edits that collide by rules the user can understand.</p>
 </body>
 </html>
 `;
@@ -86,6 +96,102 @@ const SAMPLE_PAGE = samplePage("/sample");
  * not cover.
  */
 const SAMPLE_PAGE_BAD_CANONICAL = samplePage("https://elsewhere.example/stolen");
+
+/**
+ * A page whose readable article and whole-page text differ, for
+ * `test/e2e/capture-shape.e2e.ts`: a long `<article>` Readability keeps, a
+ * short sidebar it drops (the full-page shape keeps it), a `<script>` and a
+ * `display:none` block neither shape may send.
+ */
+const SHAPE_PARAGRAPH =
+  "Local-first software keeps your data on your own machine while still supporting collaboration and sync, so the work stays yours even when the network is gone, the vendor retires the service, or the account is closed.";
+const SHAPE_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Shape fixture</title>
+</head>
+<body style="max-width:680px;margin:40px auto;font:16px/1.6 system-ui,sans-serif">
+  <article>
+    <h1>Shape fixture</h1>
+${Array.from({ length: 8 }, () => `    <p>${SHAPE_PARAGRAPH}</p>`).join("\n")}
+  </article>
+  <aside class="sidebar"><ul><li>SIDEBAR-MARK</li></ul></aside>
+  <div style="display:none">HIDDEN-MARK</div>
+  <script>var scriptMark = "SCRIPT-MARK";</script>
+</body>
+</html>
+`;
+
+/**
+ * A video page with no article text and a same-origin captions track, for
+ * `test/e2e/video-transcript.e2e.ts`. The `<video>` has no `src` (a track
+ * loads without one) and an explicit size, because the capture only reads a
+ * video with a rendered area. The `.vtt` has three cues, one with a `<v>`
+ * voice tag the capture must strip.
+ */
+const VIDEO_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Video fixture</title>
+</head>
+<body>
+  <video width="640" height="360">
+    <track kind="captions" srclang="en" src="/sample-video.vtt" />
+  </video>
+</body>
+</html>
+`;
+const VIDEO_VTT = `WEBVTT
+
+00:00.000 --> 00:02.000
+CUE-ONE local-first software keeps your data.
+
+00:02.000 --> 00:04.000
+<v Speaker>CUE-TWO the network can go away.</v>
+
+00:04.000 --> 00:06.000
+CUE-THREE and the work stays yours.
+`;
+
+/**
+ * The hard-pages corpus (`test/e2e/hard-pages.e2e.ts`), served at
+ * `GET /hard/<slug>`; the suite runs every slug listed here. Only these slugs,
+ * matched whole, are ever read: anything else — `../`, an unknown name — is a
+ * 404, so the route cannot be walked out of the fixture directory. The directory is resolved from this module's own
+ * location, never the cwd, so the route works from any working directory.
+ */
+export const HARD_PAGES: readonly string[] = [
+  "article",
+  "article-in-main",
+  "app-shell",
+  "stray-footer",
+  "dashboard",
+  "late-render",
+  "chrome-first",
+  "thin-main",
+  "empty-shell",
+  "hidden-main",
+  "shadow-console",
+  "shadow-app",
+  "closed-shadow",
+];
+const HARD_PAGES_DIR = fileURLToPath(
+  new URL("../../test/e2e/fixtures/hard-pages/", import.meta.url),
+);
+const HARD_PAGE_PATH = /^\/hard\/([a-z0-9-]+)$/;
+
+async function hardPage(pathname: string): Promise<Response> {
+  const slug = HARD_PAGE_PATH.exec(pathname)?.[1];
+  if (slug === undefined || !HARD_PAGES.includes(slug)) {
+    return new Response(null, { status: 404 });
+  }
+  return new Response(await readFile(join(HARD_PAGES_DIR, `${slug}.html`), "utf8"), {
+    status: 200,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -112,12 +218,18 @@ function isObject(v: unknown): v is Record<string, unknown> {
  * map would silently start reissuing ids the moment something did.
  */
 export interface BriefRuns {
-  readonly byId: Map<string, { expected: number; received: number; useIndex: boolean }>;
+  readonly byId: Map<
+    string,
+    { expected: number; received: number; useIndex: boolean; polls: number }
+  >;
   nextId(): string;
 }
 
 export function newBriefRuns(): BriefRuns {
-  const byId = new Map<string, { expected: number; received: number; useIndex: boolean }>();
+  const byId = new Map<
+    string,
+    { expected: number; received: number; useIndex: boolean; polls: number }
+  >();
   let counter = 0;
   return {
     byId,
@@ -146,7 +258,7 @@ export async function handleRequest(
   runs: BriefRuns = newBriefRuns(),
 ): Promise<Response> {
   const url = new URL(req.url);
-  scenario.onRequest?.(url.pathname);
+  scenario.onRequest?.(url.pathname, url.search);
   const delayMs = scenario.delayMs?.[url.pathname];
   if (delayMs !== undefined && delayMs > 0) {
     await wait(delayMs);
@@ -160,6 +272,27 @@ export async function handleRequest(
       status: 200,
       headers: { "content-type": "text/html; charset=utf-8" },
     });
+  }
+  if (req.method === "GET" && url.pathname === "/sample-shape") {
+    return new Response(SHAPE_PAGE, {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }
+  if (req.method === "GET" && url.pathname === "/sample-video") {
+    return new Response(VIDEO_PAGE, {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }
+  if (req.method === "GET" && url.pathname === "/sample-video.vtt") {
+    return new Response(VIDEO_VTT, {
+      status: 200,
+      headers: { "content-type": "text/vtt; charset=utf-8" },
+    });
+  }
+  if (req.method === "GET" && url.pathname.startsWith("/hard/")) {
+    return hardPage(url.pathname);
   }
   if (req.method === "GET" && url.pathname === "/sample-bad-canonical") {
     return new Response(SAMPLE_PAGE_BAD_CANONICAL, {
@@ -284,15 +417,17 @@ export async function handleRequest(
       scenario.stats?.[metric] ?? statsFixture(service, metric, windowMs, bucketMs),
     );
   }
-  // `GET /v1/items/{id}` (C10) — the full row `fetchItemBranch`
-  // (src/background/deploy-client.ts) reads `metadata.branch` off of. Checked
-  // AFTER `resolve`/`resolve-file`/`resolve-ids` above, which already own
-  // their own exact paths under this same `/v1/items` base — an id literally
-  // spelled "resolve" can never reach here because the exact match above
-  // already claimed it, same precedent as the `agentRuns` prefix check below
-  // being checked ahead of the generic `/v1/agents/{agent}` one.
-  if (req.method === "GET" && url.pathname.startsWith(`${GATEWAY_PATHS.items}/`)) {
-    return jsonResponse(scenario.item ?? ITEM_WITH_BRANCH);
+  // `GET /v1/incidents?url=` (N8.2). A GET, so it must be matched here, ahead
+  // of the POST-only gate that would answer it 405. Unset is a bare 404 — an
+  // older gateway without the route — so existing PagerDuty suites are
+  // unaffected.
+  if (req.method === "GET" && url.pathname === GATEWAY_PATHS.incidents) {
+    return scenario.incident === undefined
+      ? new Response(null, { status: 404 })
+      : new Response(JSON.stringify(scenario.incident.body), {
+          status: scenario.incident.status,
+          headers: { "content-type": "application/json" },
+        });
   }
   // The four egress-ledger reads. GETs, checked before the POST-only gate below.
   // `egress` is matched before its three children because none of them is a
@@ -359,7 +494,7 @@ export async function handleRequest(
     const useIndex = isObject(body) && body["useIndex"] === true;
     scenario.onBriefCreate?.((isObject(body) ? body : {}) as FedBriefCreate);
     const id = runs.nextId();
-    runs.byId.set(id, { expected: sources.length, received: 0, useIndex });
+    runs.byId.set(id, { expected: sources.length, received: 0, useIndex, polls: 0 });
     return jsonResponse({ id, status: "collecting", expected: sources.length });
   }
   const brief = /^\/v1\/briefs\/([^/]+)(?:\/(sources|run|save))?$/.exec(url.pathname);
@@ -399,6 +534,12 @@ export async function handleRequest(
     if (req.method !== "GET") {
       return new Response(null, { status: 405 });
     }
+    // `briefRunningPolls` answers that many polls of each run with `running`
+    // first, so a client's own poll loop is exercised rather than skipped.
+    run.polls += 1;
+    if (run.polls <= (scenario.briefRunningPolls ?? 0)) {
+      return jsonResponse({ status: "running" });
+    }
     // Only a run that asked to search the index ever gets clip citations back
     // — a run that did not must see none at all, the same as the real gateway.
     return jsonResponse({
@@ -416,6 +557,10 @@ export async function handleRequest(
   // an arbitrary lane name.
   if (url.pathname.startsWith(`${GATEWAY_PATHS.agents}/`)) {
     const agent = url.pathname.slice(GATEWAY_PATHS.agents.length + 1);
+    if (scenario.onAgentInvoke !== undefined) {
+      const text = await req.text();
+      scenario.onAgentInvoke(agent, text === "" ? undefined : (JSON.parse(text) as unknown));
+    }
     return (AGENT_LANES as readonly string[]).includes(agent)
       ? new Response(JSON.stringify(AGENT_INVOKE), {
           status: 202,
@@ -437,6 +582,16 @@ export async function handleRequest(
       return jsonResponse(scenario.related ?? RELATED);
     case GATEWAY_PATHS.itemsFetch:
       return jsonResponse(scenario.itemsFetch ?? FETCH_FIXTURE);
+    // `POST /v1/prereview` (N8.1). Only a scenario that opts in gets an
+    // answer: unset, it is the bare 404 below — an older gateway without the
+    // route, the capability signal the client reads as `unsupported`.
+    case GATEWAY_PATHS.prereview:
+      return scenario.prereview === undefined
+        ? new Response(null, { status: 404 })
+        : new Response(JSON.stringify(scenario.prereview.body), {
+            status: scenario.prereview.status,
+            headers: { "content-type": "application/json" },
+          });
     default:
       return new Response(null, { status: 404 });
   }

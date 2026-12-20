@@ -12,14 +12,20 @@ the readable article or your current selection into Nimbus, where it becomes
 searchable alongside your Drive files, email, and bookmarks.
 
 - **Clip an article** — extract the readable content of the current page and send
-  it to your local index.
+  it to your local index. Switch to Full page when the readable view misses what
+  you need; the choice is remembered. On a YouTube video the clip is the video's
+  transcript. A readable clip of a page with no readable article but a captioned
+  video saves the captions (a full-page clip does not). The page loads both
+  itself. On a page with no article — an admin console, a dashboard, an app
+  shell — the clip is the page's main section or its visible text, and says
+  which.
 - **Clip a selection** — highlight text and clip just that.
 - **Related items** — an on-demand panel surfaces related things already in your
   index, without leaving the tab.
 - **Know where you are** — the panel recognises a pull request, a build, an
   issue, an incident, a Confluence page, a product dashboard or a **source
   file** (GitHub / GitLab / Bitbucket / Jenkins / Jira / Linear / Confluence /
-  PagerDuty / CircleCI, self-hosted included) and names the indexed item behind
+  PagerDuty / Sentry / Monte Carlo / CircleCI, self-hosted included) and names the indexed item behind
   the page you are on.
 - **Run the agents from the page** — seven of the gateway's own agents answer
   about that item as panel lanes (impact, expert, why, catchup, decisions,
@@ -32,6 +38,16 @@ searchable alongside your Drive files, email, and bookmarks.
 - **Is it safe to ship?** — on a pull request or a build, a deploy-readiness
   section shows the gateway's verdict over active P1 incidents, failing CI runs
   and merge conflicts, once you bind the repo to a Nimbus service.
+- **Pre-review a pull request** — on a pull request, a pre-review section shows
+  how its size compares with merged PRs, the files that usually change alongside
+  the ones it touches but are missing from it, and your own past review notes on
+  that code.
+- **What changed before this alert?** — on a PagerDuty incident, a Sentry
+  issue or a Monte Carlo alert, an incident record section shows the gateway's
+  assembled record: the last deployment before it opened with its PR and CI
+  run, incidents open at the same time and earlier ones on the same service.
+  Needs a gateway that offers the narrow `incidents` scope (v12.8.0 or later;
+  Monte Carlo alerts need v12.9.0, the first that stores their page).
 - **See what was done for you** — an Activity page reads the gateway's
   append-only egress ledger back, so nothing happens on your behalf unseen.
 
@@ -45,7 +61,7 @@ no cloud calls.
 > and dev-loadable from source. Pairing, article/selection capture and clip ingest
 > (`POST /v1/clips`), the related-items panel (`POST /v1/clips/related`), the
 > offline retry queue, connection management (pairing status + unpair), quick-clip
-> entry points (right-click context menu + `Alt+Shift+C` / `Alt+Shift+S`, confirmed
+> entry points (right-click context menu + `Alt+Shift+D` / `Alt+Shift+S`, confirmed
 > by an in-page toast), the `Alt+Shift+K` command palette, and terminal-413 / rate-limited-429 handling are all
 > implemented — as are the later phases: page recognition and per-origin page
 > access (C1), the agent lanes (C2), targeted fetch and capture-as-last-resort
@@ -54,11 +70,63 @@ no cloud calls.
 > incident (C6), the source-file lanes (C7 — these need a gateway carrying the
 > file-resolve route; on an older one the page simply renders without them),
 > structured lane answers (C8), evidence titles that link to the item they name
-> (C9), and the deploy-readiness section (C10.1 and C10.3) and the DORA
-> metrics page (C10.2). Tagging `vX.Y.Z` builds, signs and submits to both stores
+> (C9), the deploy-readiness section (C10.1 and C10.3), the DORA metrics page
+> (C10.2), the pre-review section (N8.1), and the incident-record section (N8.2 —
+> its `incidents` scope needs gateway v12.8.0 or later, and its Monte Carlo pages
+> v12.9.0). Tagging `vX.Y.Z` builds, signs and submits to both stores
 > ([store/publishing.md](./store/publishing.md)); each store's own review then
 > gates the public rollout. See the
 > [changelog](./CHANGELOG.md) for the per-slice breakdown.
+
+## Vision
+
+**The browser is a front door to your Nimbus gateway.** Nimbus is one local
+gateway reached through several surfaces — the terminal, the editor, chat, and
+this browser. The agents are the product; a surface is only how you reach them
+without leaving where you already are. When you are in the browser and want
+Nimbus to do something — ask about what you are looking at, save it, run an agent
+on it, see what Nimbus suggests — you should not have to switch to a terminal.
+This extension's job is to make the gateway easier, more comfortable and more
+intuitive to use from inside the browser, so what it offers follows what the
+gateway can do. The [roadmap](./ROADMAP.md) tracks that as a map of gateway
+capabilities and whether the browser reaches each one yet.
+
+**It shows, asks and saves — it does not act.** The extension shows what Nimbus
+suggests doing; approving or carrying out an action stays at the terminal or the
+desktop app. That is the gateway's own line too: an HTTP caller cannot approve,
+and the HTTP write surface is a fixed allowlist.
+
+**Local-first, provably.** Pocket sunset; Omnivore was acquired and shut down;
+every library clipped into them went with them. Each was a cloud service that
+owned your reading. Local-first is the durable answer, and the only one that can
+make privacy something you can *see* rather than a promise: the extension talks
+to one origin on `127.0.0.1`, keeps its one secret out of every page, previews
+what a clip or a targeted fetch will send before it sends it (automatic page
+recognition, on the hosts you opt into, sends its lookup without one), and
+reads back the gateway's own ledger
+of what it went and fetched on your behalf — the fetch-and-index route is
+deliberately an audited **write** upstream (invariant I13), not a read.
+
+### The name
+
+The extension publishes as **Nimbus Companion** (decided 2026-09-21); until then
+it was "Nimbus Web Clipper". "Web Clipper (Nimbus)", by Nimbus Web Inc, holds
+that name in the store category, and the clash was *Nimbus* next to *Clipper*, so
+the new name keeps the tie to the gateway and leaves the clipper category.
+(Considered and not taken: "Nimbus — Change Impact Agent", "PR & Build Context
+Agent", "Merge Readiness Agent", "Blast Radius".)
+
+The rename covers the `name`, UI headings and store copy — nothing deeper:
+
+- **"Clip" survives as a verb** ("Clip to Nimbus", `nimbus clip pair`,
+  `/v1/clips`): it names an action, not the product.
+- **`FIREFOX_ADDON_ID` must never change.** `src/manifest/manifest.ts` pins it to
+  `web-clipper@nimbus-agent.dev`, and Firefox keys every install to that gecko id;
+  changing it orphans existing installs. The Chrome item id derives from the
+  publisher key, not the name.
+- **The repo slug, package name, Sonar key and zip names stay
+  `nimbus-web-clipper`.** They are identifiers, not branding, and none is visible
+  on a store page.
 
 ## How it works
 
@@ -138,7 +206,8 @@ Nimbus gateway repository; this repo builds against that stable surface.
 
 ## See also
 
-- [Roadmap](./ROADMAP.md) — where this extension is going and why it wins
+- [Roadmap](./ROADMAP.md) — which gateway capabilities the browser does not reach
+  yet, and in what order it will
 - [Architecture](./docs/architecture.md) — how it's built today
 - [Documentation](./docs/) — the architecture reference and the manual-verification checklist
 - [Store assets](./store/) — listing copy, privacy policy, screenshots, and the

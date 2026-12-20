@@ -38,6 +38,8 @@ function ctx(over: Partial<LaneContext> = {}): LaneContext {
     term: { kind: "none" },
     offered: null,
     connectorHealthy: true,
+    summoned: [],
+    resource: { kind: "none" },
     ...over,
   };
 }
@@ -75,6 +77,7 @@ describe("paletteRows ordering and instant rows", () => {
       "status",
       "deploy",
       "related",
+      "ask-page",
       "clip-page",
       "clip-selection",
     ]);
@@ -84,21 +87,44 @@ describe("paletteRows ordering and instant rows", () => {
     expect(ids(paletteRows(input(BUILD, pending)))).toContain("deploy");
     expect(ids(paletteRows(input(HOME, pending)))).toEqual([
       "status",
+      "ask-page",
       "clip-page",
       "clip-selection",
     ]);
     expect(ids(paletteRows(input(ISSUE, pending)))).toEqual([
       "status",
       "related",
+      "ask-page",
       "clip-page",
       "clip-selection",
     ]);
     expect(ids(paletteRows(input(NONE, pending)))).toEqual([
       "status",
       "related",
+      "ask-page",
       "clip-page",
       "clip-selection",
     ]);
+  });
+  it("offers Ask about this page on a recognised and an unrecognised page, between related and the clip rows", () => {
+    for (const r of [PR, NONE]) {
+      const rows = paletteRows(input(r, pending));
+      const order = ids(rows);
+      const at = order.indexOf("ask-page");
+      expect(rows[at]).toEqual({
+        id: "ask-page",
+        title: "Ask about this page",
+        enabled: true,
+        action: { kind: "ask-page" },
+      });
+      expect(order[at - 1]).toBe("related");
+      expect(order[at + 1]).toBe("clip-page");
+    }
+  });
+  it("places Ask about this page before the clip rows on a home surface, which has no related row", () => {
+    const order = ids(paletteRows(input(HOME, pending)));
+    expect(order.indexOf("ask-page")).toBe(order.indexOf("clip-page") - 1);
+    expect(order).not.toContain("related");
   });
   it("deploy needs scope and origin", () => {
     expect(ids(paletteRows(input(rec("pr"), pending)))).not.toContain("deploy");
@@ -115,8 +141,14 @@ describe("paletteRows ordering and instant rows", () => {
   it("lane rows come before deploy and keep AGENT_LANES order", () => {
     const rows = paletteRows(input(PR, done(ctx())));
     const order = ids(rows);
-    expect(order.slice(0, -4).every((i) => i.startsWith("lane:"))).toBe(true);
-    expect(order.slice(-4)).toEqual(["deploy", "related", "clip-page", "clip-selection"]);
+    expect(order.slice(0, -5).every((i) => i.startsWith("lane:"))).toBe(true);
+    expect(order.slice(-5)).toEqual([
+      "deploy",
+      "related",
+      "ask-page",
+      "clip-page",
+      "clip-selection",
+    ]);
     expect(rows.find((r) => r.id === "lane:expert")?.action).toEqual({
       kind: "intent",
       intent: { kind: "lane", lane: "expert" },
@@ -286,14 +318,16 @@ describe("reducePalette", () => {
   });
   it("move wraps and skips disabled rows", () => {
     const small = paletteRows(input(HOME, pending));
-    // enabled: clip-page only
+    // enabled: ask-page, clip-page (clip-selection is disabled with no selection)
     const s0 = reducePalette(fresh, { kind: "rows-changed" }, small);
-    expect(s0.activeId).toBe("clip-page");
-    expect(reducePalette(s0, { kind: "move", delta: 1 }, small).activeId).toBe("clip-page");
+    expect(s0.activeId).toBe("ask-page");
+    const b = reducePalette(s0, { kind: "move", delta: 1 }, small);
+    expect(b.activeId).toBe("clip-page");
+    expect(reducePalette(b, { kind: "move", delta: 1 }, small).activeId).toBe("ask-page");
     const wide = paletteRows(input(HOME, pending, "x"));
-    const a = reducePalette(s0, { kind: "move", delta: 1 }, wide);
+    const a = reducePalette(b, { kind: "move", delta: 1 }, wide);
     expect(a.activeId).toBe("clip-selection");
-    expect(reducePalette(a, { kind: "move", delta: 1 }, wide).activeId).toBe("clip-page");
+    expect(reducePalette(a, { kind: "move", delta: 1 }, wide).activeId).toBe("ask-page");
     expect(reducePalette(s0, { kind: "move", delta: -1 }, wide).activeId).toBe("clip-selection");
   });
   it("move skips rows the filter hides", () => {
@@ -388,5 +422,100 @@ describe("paletteRows — the oncall lane", () => {
   it("an incident whose gateway does not offer oncall yields no oncall row", () => {
     const c = ctx({ surfaceKind: "incident", offered: ["expert", "why", "ownership"] });
     expect(ids(paletteRows(input(INCIDENT, done(c))))).not.toContain("lane:oncall");
+  });
+});
+
+describe("a summoned lane row", () => {
+  const summonedCtx = (offered: LaneContext["offered"]) =>
+    ctx({ surfaceKind: null, pageSubject: false, offered, summoned: ["huddle"] });
+
+  it("offers the team row, titled as its question, with a lane intent", () => {
+    const row = paletteRows(input(NONE, done(summonedCtx(["huddle"])))).find(
+      (r) => r.id === "lane:huddle",
+    );
+    expect(row?.title).toBe("What has my team been doing?");
+    expect(row?.action).toEqual({ kind: "intent", intent: { kind: "lane", lane: "huddle" } });
+  });
+
+  it("offers the services row after the team row, with huddle still first", () => {
+    const c = ctx({
+      surfaceKind: null,
+      pageSubject: false,
+      offered: ["huddle", "excellence"],
+      summoned: ["huddle", "excellence"],
+    });
+    const rows = paletteRows(input(NONE, done(c)));
+    const laneIds = ids(rows).filter((id) => id.startsWith("lane:"));
+    expect(laneIds).toEqual(["lane:huddle", "lane:excellence"]);
+    expect(rows.find((r) => r.enabled)?.id).toBe("lane:huddle");
+    const row = rows.find((r) => r.id === "lane:excellence");
+    expect(row?.title).toBe("How are my services doing?");
+    expect(row?.action).toEqual({ kind: "intent", intent: { kind: "lane", lane: "excellence" } });
+  });
+
+  it("offers no services row when the roster omits it or could not be read", () => {
+    const only = ctx({
+      surfaceKind: null,
+      pageSubject: false,
+      offered: ["huddle"],
+      summoned: ["huddle", "excellence"],
+    });
+    expect(ids(paletteRows(input(NONE, done(only))))).not.toContain("lane:excellence");
+    expect(ids(paletteRows(input(NONE, done(summonedCtx(null)))))).not.toContain("lane:excellence");
+  });
+
+  it("offers no team row when the roster could not be read", () => {
+    expect(ids(paletteRows(input(NONE, done(summonedCtx(null)))))).not.toContain("lane:huddle");
+  });
+});
+
+describe("the still-used row", () => {
+  const TITLE = "Is this resource still used?";
+  const READY = { kind: "ready", ref: "arn:aws:s3:::legacy" } as const;
+  const rowsFor = (c: LaneContext, selection = "arn:aws:s3:::legacy") =>
+    paletteRows(input(PR, done(c), selection));
+  const row = (c: LaneContext, selection?: string) =>
+    rowsFor(c, selection).find((r) => r.id === "lane:janitor");
+
+  it("offers the row with a generic title, the teammates hint and a still-used intent", () => {
+    const r = row(ctx({ resource: READY, offered: ["impact", "janitor"] }));
+    expect(r).toEqual({
+      id: "lane:janitor",
+      title: TITLE,
+      hint: "Asks your paired teammates",
+      enabled: true,
+      action: {
+        kind: "intent",
+        intent: { kind: "selection", text: "arn:aws:s3:::legacy", intent: "still-used" },
+      },
+    });
+  });
+
+  // Never the default Enter target on a page whose own lanes lead.
+  it("comes after every other lane row", () => {
+    const ids = rowsFor(ctx({ resource: READY, offered: ["impact", "expert", "janitor"] }))
+      .map((r) => r.id)
+      .filter((id) => id.startsWith("lane:"));
+    expect(ids.at(-1)).toBe("lane:janitor");
+    expect(ids).toContain("lane:impact");
+  });
+
+  it("is disabled with the refusal when the selection is not a resource id", () => {
+    const r = row(
+      ctx({ resource: { kind: "refused", reason: "bad_chars" }, offered: ["janitor"] }),
+      "my bucket",
+    );
+    expect(r).toMatchObject({
+      title: TITLE,
+      enabled: false,
+      action: null,
+      hint: "That isn't a resource id — letters, digits and _ : . - / only.",
+    });
+  });
+
+  it("is absent without a selection, or when the gateway does not offer it", () => {
+    expect(row(ctx({ offered: ["janitor"] }), "")).toBeUndefined();
+    expect(row(ctx({ resource: READY, offered: ["impact"] }))).toBeUndefined();
+    expect(row(ctx({ resource: READY, offered: null }))).toBeUndefined();
   });
 });

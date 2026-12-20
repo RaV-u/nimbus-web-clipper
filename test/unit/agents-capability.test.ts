@@ -8,6 +8,7 @@ import {
   itemArmPolicy,
   meetsFloor,
   offeredLanes,
+  offeredOnAnyPage,
 } from "../../src/background/agents-capability.ts";
 import { AGENT_LANES } from "../../src/shared/types.ts";
 
@@ -337,6 +338,9 @@ describe("offeredLanes", () => {
     expect(offeredLanes(roster([...AGENT_LANES], "7.6.0"), "pr")).toEqual([
       "glossary",
       "oncall",
+      "huddle",
+      "excellence",
+      "janitor",
       "impact",
       "expert",
       "why",
@@ -436,6 +440,71 @@ describe("offeredLanes and the existence-required oncall lane", () => {
     "an unavailable roster still returns null on %s",
     (kind) => {
       expect(offeredLanes({ unavailable: true }, kind)).toBeNull();
+    },
+  );
+});
+
+// An unrecognised page has no SurfaceKind, so `offeredLanes` cannot answer for it;
+// this is the answer the palette and panel read there, and the one place a
+// summoned lane (`huddle` or `excellence`) is most likely to be asked for.
+describe("offeredOnAnyPage", () => {
+  it("withholds only the fail-closed lanes when the roster could not be read", () => {
+    expect(offeredOnAnyPage({ unavailable: true })).toEqual(
+      AGENT_LANES.filter(
+        (lane) => lane !== "huddle" && lane !== "excellence" && lane !== "janitor",
+      ),
+    );
+  });
+
+  it("offers exactly the published lanes, in render order", () => {
+    expect(offeredOnAnyPage({ names: ["glossary", "huddle"], version: null })).toEqual([
+      "glossary",
+      "huddle",
+    ]);
+  });
+
+  it("ignores a published name no lane answers to", () => {
+    expect(offeredOnAnyPage({ names: ["standup", "huddle"], version: "9.0.0" })).toEqual([
+      "huddle",
+    ]);
+  });
+});
+
+// A summoned lane fails closed: on a surface whose unavailable roster still yields a
+// LIST (an item surface), that list must not quietly include it.
+describe("offeredLanes and a summoned lane", () => {
+  it.each(["issue", "incident"] as const)(
+    "withholds huddle on %s when the roster is unavailable",
+    (kind) => {
+      expect(offeredLanes({ unavailable: true }, kind)).not.toContain("huddle");
+    },
+  );
+
+  it.each(["issue", "incident"] as const)(
+    "withholds excellence on %s when the roster is unavailable",
+    (kind) => {
+      expect(offeredLanes({ unavailable: true }, kind)).not.toContain("excellence");
+    },
+  );
+
+  it("offers excellence only when published, with no floor", () => {
+    expect(offeredLanes({ names: ["excellence"], version: null }, "issue")).toEqual(["excellence"]);
+    expect(offeredLanes({ names: ["huddle"], version: "9.0.0" }, "issue")).not.toContain(
+      "excellence",
+    );
+    expect(offeredOnAnyPage({ names: ["glossary"], version: null })).not.toContain("excellence");
+  });
+
+  it("offers huddle when published, with no floor", () => {
+    expect(offeredLanes({ names: ["huddle"], version: null }, "issue")).toEqual(["huddle"]);
+  });
+});
+
+describe("offeredLanes and a resource lane", () => {
+  it.each(["issue", "incident"] as const)(
+    "withholds janitor on %s when the roster is unavailable",
+    (kind) => {
+      expect(offeredLanes({ unavailable: true }, kind)).not.toContain("janitor");
     },
   );
 });

@@ -66,6 +66,13 @@ export const RESOLVE_FIXTURE = {
     // make the asserted fixture drift by a day every day, which is the opposite
     // of what a pinned test fixture should do.
     modified_at: 1_700_000_000_000,
+    // The page's own branch (gateway v10.13.0+), which the deploy verdict sends
+    // as `target_ref`. Load-bearing for `deploy-bind`, `deploy-verdict` and
+    // `deploy-risk` (deploy-readiness.e2e.ts): their PR page resolves to this
+    // default answer, and their bindings name no default branch — without it
+    // the CI check would be unchecked (`refBasis: "none"`) and no verdict would
+    // read "Clear to deploy".
+    branch: "main",
   },
 } as const;
 
@@ -329,7 +336,8 @@ export interface AgentRunDoneResponse {
     | AgentRunGlossaryFindingsWire
     | AgentRunDecisionsFindingsWire
     | AgentRunCatchupFindingsWire
-    | AgentRunOncallFindingsWire;
+    | AgentRunOncallFindingsWire
+    | AgentRunExcellenceFindingsWire;
   readonly synthesis?: AgentRunSynthesisWire;
 }
 
@@ -900,6 +908,140 @@ export const AGENT_RUN_DONE_ONCALL: AgentRunDoneResponse = {
 };
 
 /**
+ * Wire shape of the `excellence` lane's brief (`ExcellenceBrief`, Nimbus
+ * `packages/gateway/src/agents/_lib/excellence-types.ts`), hand-mirrored like
+ * {@link AgentRunOncallFindingsWire}. The WHOLE wire object: `agentVersion`,
+ * `latencyMs`, `gaps` and `query.service` / `query.team` are fields the client's
+ * projection (`excellenceFindingsFrom`) drops, here so the e2e proves the guard
+ * narrows a real payload. Each lane is `{ok:true,value}` or `{ok:false,reason}`.
+ */
+export interface AgentRunExcellenceFindingsWire {
+  readonly kind: "excellence";
+  readonly agentVersion: 1;
+  readonly generatedAt: number;
+  readonly latencyMs: number;
+  readonly gaps: readonly unknown[];
+  readonly query: {
+    readonly service: string | null;
+    readonly team: string | null;
+    readonly windowDays: number;
+  };
+  readonly services: readonly {
+    readonly id: string;
+    readonly declared: boolean;
+    readonly owners: readonly { readonly value: string; readonly source: string }[];
+  }[];
+  readonly change: ExcellenceLaneWire<{
+    readonly rows: readonly Record<string, unknown>[];
+    readonly top: readonly string[];
+  }>;
+  readonly dora: ExcellenceLaneWire<readonly Record<string, unknown>[]>;
+  readonly flags: ExcellenceLaneWire<Record<string, unknown>>;
+  readonly incidents: ExcellenceLaneWire<readonly Record<string, unknown>[]>;
+}
+
+type ExcellenceLaneWire<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * `GET /v1/agents/runs/{id}` for an `excellence` invoke — opted into via
+ * `Scenario.agentRun`. Reaches every union arm once: change rows `active` (with
+ * and without a gap), `quiet` and `not_measurable`; DORA with a null value and
+ * a gap; flags `counts`; incidents `count`, `no_bindings`, `no_data` and
+ * `unsynced`.
+ */
+export const AGENT_RUN_DONE_EXCELLENCE: AgentRunDoneResponse = {
+  status: "done",
+  brief: "Four services in scope; checkout has the most recent change.",
+  findings: {
+    kind: "excellence",
+    agentVersion: 1,
+    generatedAt: 1_700_000_000_000,
+    latencyMs: 410,
+    gaps: [],
+    query: { service: null, team: null, windowDays: 30 },
+    services: [
+      {
+        id: "checkout",
+        declared: true,
+        owners: [{ value: "team-payments", source: "nimbus.toml" }],
+      },
+      { id: "search", declared: true, owners: [] },
+      { id: "ledger", declared: false, owners: [] },
+      { id: "mailer", declared: true, owners: [{ value: "team-comms", source: "backstage" }] },
+    ],
+    change: {
+      ok: true,
+      value: {
+        rows: [
+          { id: "search", kind: "quiet" },
+          {
+            id: "checkout",
+            kind: "active",
+            prs: 7,
+            prGap: null,
+            deploys: 12,
+            deployGap: null,
+            total: 19,
+          },
+          {
+            id: "mailer",
+            kind: "active",
+            prs: 2,
+            prGap: null,
+            deploys: null,
+            deployGap: "no_deploy_source",
+            total: 2,
+          },
+          { id: "ledger", kind: "not_measurable", gaps: ["no_repo_binding"] },
+        ],
+        top: ["checkout", "mailer"],
+      },
+    },
+    dora: {
+      ok: true,
+      value: [
+        {
+          id: "checkout",
+          metrics: [
+            { name: "deployment frequency", value: 1.5, unit: "deploys_per_day", gap: null },
+            { name: "lead time", value: 5400, unit: "seconds_median", gap: null },
+            { name: "change failure rate", value: null, unit: "ratio", gap: "no_incident_source" },
+            { name: "time to restore", value: 1800, unit: "seconds_median", gap: null },
+          ],
+        },
+      ],
+    },
+    flags: {
+      ok: true,
+      value: {
+        kind: "counts",
+        stale: 3,
+        fresh: 11,
+        notJudged: 2,
+        archived: 1,
+        notApplicable: 0,
+        staleKeys: ["new-checkout-flow"],
+        unsynced: [],
+        zeroRows: [],
+        emptyBindings: [],
+        unboundServices: ["mailer"],
+      },
+    },
+    incidents: {
+      ok: true,
+      value: [
+        { id: "checkout", kind: "count", open: 2, capped: false, unknown: 0, unsynced: [] },
+        { id: "search", kind: "no_bindings" },
+        { id: "ledger", kind: "no_data", unsynced: ["pagerduty"] },
+        { id: "mailer", kind: "unsynced", sources: ["pagerduty"] },
+      ],
+    },
+  },
+};
+
+/**
  * `GET /v1/items/resolve-ids` row — the wire shape `resolveItemIds`
  * (gateway-client.ts) parses. That client reads `id` and `url` only and
  * ignores the rest, but this fixture carries every field the real route
@@ -1395,21 +1537,6 @@ export function statsFixture(
   };
 }
 
-/**
- * `GET /v1/items/{id}` (C10) — the full row `fetchItemBranch`
- * (src/background/deploy-client.ts) reads `metadata.branch` off of, for §4.3's
- * ref ladder's first rung. Carries only what that reader needs; the real route
- * answers the whole row including `body`, which that function's own doc comment
- * forbids letting cross into a page — a fixture carrying a `body` field would
- * invite a future reader to reach for it.
- */
-export const ITEM_WITH_BRANCH = {
-  data: {
-    id: "github:acme/web#482",
-    metadata: { branch: "main" },
-  },
-} as const;
-
 export interface Scenario {
   /** Keyed by the exact `url` query param `GET /v1/items/resolve` receives. */
   readonly resolve?: Readonly<Record<string, unknown>>;
@@ -1439,6 +1566,10 @@ export interface Scenario {
   readonly ingest?: unknown;
   readonly itemsFetch?: unknown;
   readonly agentRun?: unknown;
+  /** Called with every `POST /v1/agents/{agent}` — the agent name and the body
+   *  as it arrived (`undefined` for an empty one): what a lane actually sent,
+   *  which no unit test of the client can say. */
+  readonly onAgentInvoke?: (agent: string, body: unknown) => void;
   /**
    * `GET /v1/agents` — the roster (`{ agents, version? }`) C6 reads to decide
    * which lanes to offer. UNSET keeps the route answering exactly what it did
@@ -1466,8 +1597,24 @@ export interface Scenario {
   readonly stats?: Readonly<Record<string, unknown>>;
   /** `GET /v1/metrics/dora` (C10). Defaults to DORA_METRICS_FIXTURE. */
   readonly doraMetrics?: unknown;
-  /** `GET /v1/items/{id}` (C10). Defaults to ITEM_WITH_BRANCH. */
-  readonly item?: unknown;
+  /**
+   * `POST /v1/prereview` (N8.1) — the status AND the JSON body to answer with.
+   * Its own field rather than `status` because the 403 scope gap and the
+   * `unresolved` misses are statuses that carry a body, and the generic
+   * `status` override answers a null one. UNSET answers a plain 404 with no
+   * body, like a gateway older than the route — which the client reads as
+   * `unsupported` and the panel renders as nothing — so every existing suite is
+   * unaffected.
+   */
+  readonly prereview?: { readonly status: number; readonly body: unknown };
+  /**
+   * `GET /v1/incidents` (N8.2) — the status AND the JSON body to answer with,
+   * for the same reason as `prereview`: the `incidents` scope gap and the
+   * `data` gap of a gateway older than the scope are statuses that carry a
+   * body. UNSET answers a plain 404 with no body — an older gateway without the
+   * route — so every existing PagerDuty suite sees nothing, not a 405.
+   */
+  readonly incident?: { readonly status: number; readonly body: unknown };
   /** Path → HTTP status, applied before the body is chosen. */
   readonly status?: Readonly<Record<string, number>>;
   /**
@@ -1497,8 +1644,12 @@ export interface Scenario {
    * owns is a value to assert on, same as a locator — never a mutable control
    * endpoint the server exposes to itself, which is what would make one test's
    * meaning depend on another's.
+   *
+   * `search` (the raw query string, `?` included, or `""`) is for the claims
+   * about WHAT was asked rather than whether — the deploy verdict's
+   * `target_ref`, say. A pathname-only caller simply ignores it.
    */
-  readonly onRequest?: (pathname: string) => void;
+  readonly onRequest?: (pathname: string, search: string) => void;
   /** Called with every `POST /v1/briefs/{id}/sources` body — the assertion no
    *  unit test can make: what a feed actually put on the wire. */
   readonly onBriefSource?: (source: FedBriefSource) => void;
@@ -1506,6 +1657,9 @@ export interface Scenario {
    *  test can make: whether `useIndex` actually left the browser, rather than
    *  the client's own idea of what it sent. */
   readonly onBriefCreate?: (body: FedBriefCreate) => void;
+  /** How many polls of each brief run answer `running` before it reports
+   *  `done`. Absent (0): done on the first poll, as before. */
+  readonly briefRunningPolls?: number;
   /** Called with every `POST /v1/clips` body — the assertion no unit test and
    *  no preview check can make: whether `canonicalUrl` actually left the
    *  browser. A regression could hide the preview's Canonical URL row while
@@ -1520,6 +1674,9 @@ export interface FedClip {
   readonly url?: unknown;
   readonly canonicalUrl?: unknown;
   readonly source?: unknown;
+  readonly mode?: unknown;
+  readonly body?: unknown;
+  readonly shape?: unknown;
 }
 
 /** One create body `POST /v1/briefs` received — the wire shape, unknown
@@ -1530,3 +1687,290 @@ export interface FedBriefCreate {
   readonly sources?: unknown;
   readonly useIndex?: unknown;
 }
+
+/** A `pr_prereview` brief as `POST /v1/prereview` answers it (N8.1). */
+export const PREREVIEW_BRIEF = {
+  kind: "pr_prereview",
+  agentVersion: 1,
+  generatedAt: 1_760_000_000_000,
+  latencyMs: 42,
+  gaps: [
+    {
+      category: "missing_connector",
+      detail: "No review history is indexed for this repository.",
+      remediation: "Connect GitHub reviews.",
+    },
+  ],
+  target: {
+    itemId: "item-pr-1",
+    service: "github",
+    repo: "acme/widgets",
+    number: 42,
+    title: "Add widget cache",
+    url: "https://github.com/acme/widgets/pull/42",
+    state: "open",
+    files: ["src/cache.ts", "src/index.ts"],
+    filesCovered: true,
+    filesTruncated: false,
+    apiFileCount: 2,
+  },
+  coChanges: [
+    {
+      area: ".",
+      companion: "docs",
+      companionKind: "directory",
+      count: 4,
+      cohort: 6,
+      examples: [
+        {
+          itemId: "item-pr-9",
+          title: "Rework docs",
+          url: "https://github.com/acme/widgets/pull/9",
+          mergedAtMs: 1_750_000_000_000,
+        },
+      ],
+    },
+  ],
+  reviewNotes: [
+    {
+      pr: {
+        itemId: "item-pr-7",
+        title: "Add widget loader",
+        url: "https://github.com/acme/widgets/pull/7",
+        mergedAtMs: 1_740_000_000_000,
+      },
+      state: "CHANGES_REQUESTED",
+      reviewedAtMs: 1_739_000_000_000,
+      body: "Please rename this helper.",
+    },
+    {
+      pr: {
+        itemId: "item-pr-8",
+        title: "Add widget tests",
+        url: null,
+        mergedAtMs: null,
+      },
+      state: "COMMENTED",
+      reviewedAtMs: 1_741_000_000_000,
+      body: "Could use a test for the empty case.",
+    },
+  ],
+  reviewTerms: [
+    { term: "naming", reviews: 3 },
+    { term: "tests", reviews: 2 },
+  ],
+  size: { total: 120, cohortMedian: 80, percentile: 70, comparable: 30 },
+  counts: {
+    historyUsed: 6,
+    historyNoCoverage: 0,
+    historyTruncated: 0,
+    areasTotal: 1,
+    areasCut: 0,
+    areasThinHistory: 0,
+    findingsCut: 0,
+    reviewsMatched: 5,
+  },
+} as const;
+
+/**
+ * A `GET /v1/incidents?url=…` 200 envelope (N8.2): the row's own `id`,
+ * `version`, `status`, `assembledAtMs`, the full `IncidentRecordV1` and its
+ * markdown. The record carries the lanes the panel never renders (`chat`,
+ * `data`, `onCall`, `history`, `counts`, `binding.via`) so a test can pin that
+ * the parsed view drops them.
+ */
+export const INCIDENT_RESPONSE = {
+  id: "rec-1",
+  version: 3,
+  status: "open",
+  assembledAtMs: 1_760_000_600_000,
+  record: {
+    schema: 1,
+    engine: 2,
+    trigger: {
+      itemId: "item-pd-1",
+      service: "pagerduty",
+      type: "incident",
+      providerId: "Q1ABC",
+      title: "checkout latency above SLO",
+      url: "https://acme.pagerduty.com/incidents/Q1ABC",
+      status: "open",
+      statusRaw: "triggered",
+      severity: "P1",
+      severityRaw: "P1",
+      opened: { ms: 1_760_000_000_000, basis: "provider" },
+      closed: { ms: null, basis: "none" },
+      firstObservedMs: 1_760_000_060_000,
+      assigneeCount: 1,
+      slaStatus: null,
+    },
+    binding: {
+      bound: true,
+      service: "checkout",
+      via: "pagerduty_service",
+      unboundReason: null,
+    },
+    change: {
+      skipped: null,
+      deployment: {
+        id: "item-deploy-1",
+        title: "Deploy checkout 1.4.2",
+        url: "https://github.com/acme/checkout/deployments/1",
+        provider: "github",
+        environment: "production",
+        sha: "a1b2c3d",
+        ref: "main",
+        startedAtMs: 1_759_999_000_000,
+        finishedAtMs: 1_759_999_100_000,
+        conclusion: "success",
+        minutesBeforeOpen: 15,
+        rule: "last_deployment_before_open",
+      },
+      graphCorrelated: true,
+      pr: {
+        id: "item-pr-12",
+        title: "Cache cart totals",
+        url: "https://github.com/acme/checkout/pull/12",
+        service: "github",
+        mergedAtMs: 1_759_998_000_000,
+        additions: 120,
+        deletions: 30,
+        changedFiles: 4,
+        rule: "graph:deployed+merged_as",
+      },
+      ci: {
+        id: "item-ci-7",
+        title: "build #7",
+        url: null,
+        service: "github",
+        conclusion: "success",
+        atMs: 1_759_998_500_000,
+        rule: "graph:built_by",
+      },
+    },
+    chat: {
+      skipped: null,
+      fromMs: 1_759_913_600_000,
+      terms: ["checkout"],
+      termsSource: "derived",
+      total: 1,
+      messages: [
+        {
+          id: "item-chat-1",
+          service: "slack",
+          title: "checkout is slow again",
+          url: null,
+          atMs: 1_760_000_100_000,
+          rule: "chat_phrase:checkout",
+        },
+      ],
+    },
+    prior: {
+      skipped: null,
+      total: 3,
+      incidents: [
+        {
+          id: "item-pd-0",
+          service: "pagerduty",
+          type: "incident",
+          title: "checkout 5xx spike",
+          url: "https://acme.pagerduty.com/incidents/Q0XYZ",
+          openedAtMs: 1_750_000_000_000,
+          status: "closed",
+          closedAtMs: 1_750_003_600_000,
+          closedBasis: "observed",
+          actions: 2,
+          rule: "same_service_prior",
+        },
+        {
+          id: "item-pd-00",
+          service: "pagerduty",
+          type: "incident",
+          title: "checkout timeouts",
+          url: null,
+          openedAtMs: null,
+          status: "unknown",
+          closedAtMs: null,
+          closedBasis: "none",
+          actions: 0,
+          rule: "same_service_prior",
+        },
+      ],
+    },
+    concurrent: {
+      skipped: null,
+      total: 1,
+      records: [
+        {
+          recordId: "rec-2",
+          triggerItemId: "item-sentry-1",
+          source: "sentry",
+          severity: null,
+          service: "checkout",
+          openedAtMs: 1_760_000_300_000,
+          rule: "concurrent_30m",
+        },
+      ],
+    },
+    data: null,
+    onCall: {
+      status: "ok",
+      resolvedVia: "service_id",
+      youAreOnCall: false,
+      current: [
+        {
+          userName: "Dana",
+          scheduleName: "Checkout primary",
+          level: 1,
+          startMs: 1_759_900_000_000,
+          endMs: 1_760_500_000_000,
+          isMe: false,
+        },
+      ],
+      next: [],
+      rule: "on_call_now",
+    },
+    history: {
+      startsMs: 1_740_000_000_000,
+      total: 1,
+      truncated: 0,
+      rows: [
+        {
+          key: "status",
+          from: null,
+          to: "triggered",
+          observedAtMs: 1_760_000_060_000,
+          sourceAtMs: 1_760_000_000_000,
+        },
+      ],
+    },
+    gaps: [
+      {
+        category: "missing_connector",
+        detail: "No chat source is connected.",
+        remediation: "Connect Slack.",
+      },
+    ],
+    counts: {
+      chat: 1,
+      prior: 3,
+      concurrent: 1,
+      history: 1,
+      dataLineage: 0,
+      dataOrchestration: 0,
+      dataPrs: 0,
+    },
+    version: 3,
+    assembledAtMs: 1_760_000_600_000,
+    freshness: {
+      rows: [
+        { service: "pagerduty", connected: true, lastSyncMs: 1_760_000_500_000 },
+        { service: "github", connected: true, lastSyncMs: null },
+        { service: "slack", connected: false, lastSyncMs: null },
+      ],
+      chatToMs: 1_760_000_600_000,
+      onCallStale: false,
+    },
+  },
+  markdown: "# Incident: checkout latency above SLO\n",
+} as const;

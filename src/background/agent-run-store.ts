@@ -80,7 +80,19 @@ export type RunSubject =
    * repository — and the same path in two repositories — are different subjects,
    * and a key that dropped either would serve one file's run for the other.
    */
-  | { readonly kind: "file"; readonly repo: string; readonly refAndPath: string };
+  | { readonly kind: "file"; readonly repo: string; readonly refAndPath: string }
+  /**
+   * A summoned lane (`huddle`, `excellence`). No fields: it takes no input, so the
+   * lane in the key is the whole subject — ONE run per lane shared across every
+   * page it is asked on, so the gateway's work runs once per TTL, not once per tab.
+   */
+  | { readonly kind: "summoned" }
+  /**
+   * A resource id asked about by the `janitor` lane. One run per ref, shared
+   * across pages. Like a term it is bounded only by what can be selected, so it
+   * shares the term's sub-budget (`MAX_STORED_TERM_RUNS`).
+   */
+  | { readonly kind: "resource"; readonly ref: string };
 
 export interface StoredRun {
   readonly subject: RunSubject;
@@ -98,6 +110,12 @@ export interface StoredRun {
 const KEY_SEP = "\u0000";
 
 function subjectValue(subject: RunSubject): string {
+  if (subject.kind === "summoned") {
+    return "";
+  }
+  if (subject.kind === "resource") {
+    return subject.ref;
+  }
   if (subject.kind === "item") {
     return subject.id;
   }
@@ -110,6 +128,11 @@ function subjectValue(subject: RunSubject): string {
   return subject.kind === "file" ? `${subject.repo}${KEY_SEP}${subject.refAndPath}` : subject.term;
 }
 
+/** A subject bounded only by what the user can select: a term or a resource ref. */
+function isSelectionKeyed(subject: RunSubject): boolean {
+  return subject.kind === "term" || subject.kind === "resource";
+}
+
 function makeKey(subject: RunSubject, lane: AgentLane): string {
   return `${subject.kind}${KEY_SEP}${subjectValue(subject)}${KEY_SEP}${lane}`;
 }
@@ -117,6 +140,12 @@ function makeKey(subject: RunSubject, lane: AgentLane): string {
 function isRunSubject(v: unknown): v is RunSubject {
   if (!isObject(v)) {
     return false;
+  }
+  if (v["kind"] === "summoned") {
+    return true;
+  }
+  if (v["kind"] === "resource") {
+    return typeof v["ref"] === "string";
   }
   if (v["kind"] === "item") {
     return typeof v["id"] === "string";
@@ -248,6 +277,20 @@ const exclusively = createWriteChain();
  */
 export const MAX_FINDINGS_BYTES = 16 * 1024;
 
+/**
+ * The budget for a SUMMONED run (`huddle`, `excellence`): one answer about a whole team or
+ * scope, where every other lane answers about one page. Raising it is bounded by construction —
+ * `{kind:"summoned"}` has no fields, so ONE such run exists per lane — two lanes, so at
+ * most 96 KB (2 x 48 KB over the base budget) added to the store's 256 KB worst case.
+ * The projections bound the answer too (`huddleFindingsFrom`, `excellenceFindingsFrom`); this
+ * is what lets a team of ten keep its grouped view.
+ */
+export const MAX_SUMMONED_FINDINGS_BYTES = 64 * 1024;
+
+function findingsBudget(subject: RunSubject): number {
+  return subject.kind === "summoned" ? MAX_SUMMONED_FINDINGS_BYTES : MAX_FINDINGS_BYTES;
+}
+
 /** `findings` plus `itemUrls`, measured together — the map is counted in the
  *  SAME budget `findings` alone used to be measured against, never a bound of
  *  its own. `itemUrls` is `undefined` on every lane but `expert`/`catchup`
@@ -302,7 +345,7 @@ export function putRun(run: StoredRun, nowMs: number): Promise<void> {
   const bounded =
     run.state.kind === "done" &&
     run.state.findings !== undefined &&
-    findingsAndUrlsBytes(run.state.findings, run.state.itemUrls) > MAX_FINDINGS_BYTES
+    findingsAndUrlsBytes(run.state.findings, run.state.itemUrls) > findingsBudget(run.subject)
       ? { ...run, state: withoutFindings(run.state) }
       : run;
   return exclusively(async () => {
@@ -313,13 +356,14 @@ export function putRun(run: StoredRun, nowMs: number): Promise<void> {
     // Oldest write survives longest against the cap; evict by writtenAtMs, not
     // by incidental object-key insertion order.
     entries.sort(([, a], [, b]) => a.writtenAtMs - b.writtenAtMs);
-    // Terms are evicted against their OWN budget first, before the global cap is
-    // consulted at all — see MAX_STORED_TERM_RUNS. Doing it in this order is the
-    // whole point: an over-budget term must displace the oldest term, never the
-    // oldest item, however recently that term was written.
-    let termCount = entries.filter(([, e]) => e.subject.kind === "term").length;
+    // Selection-keyed subjects (terms and resource refs) are evicted against their
+    // OWN budget first, before the global cap is consulted at all — see
+    // MAX_STORED_TERM_RUNS. Doing it in this order is the whole point: an
+    // over-budget selection must displace the oldest selection, never the oldest
+    // item, however recently it was written.
+    let termCount = entries.filter(([, e]) => isSelectionKeyed(e.subject)).length;
     while (termCount > MAX_STORED_TERM_RUNS) {
-      const oldestTerm = entries.findIndex(([, e]) => e.subject.kind === "term");
+      const oldestTerm = entries.findIndex(([, e]) => isSelectionKeyed(e.subject));
       entries.splice(oldestTerm, 1);
       termCount -= 1;
     }
@@ -385,7 +429,7 @@ export function putItemUrls(
     // the map is measured on its own merit rather than skipped because its
     // usual companion is already gone.
     const bounded =
-      findingsAndUrlsBytes(found.state.findings, itemUrls) > MAX_FINDINGS_BYTES
+      findingsAndUrlsBytes(found.state.findings, itemUrls) > findingsBudget(found.subject)
         ? withoutFindings(merged)
         : merged;
     await storageSet(STORE_KEY, {

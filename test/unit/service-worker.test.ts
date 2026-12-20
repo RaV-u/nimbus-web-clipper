@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { StoredRun } from "../../src/background/agent-run-store.ts";
 import { addNavigationListener } from "../../src/browser/tabs.ts";
+import { QUEUED_TEXT } from "../../src/shared/clip-messages.ts";
 import type { QueuedClip } from "../../src/shared/queue.ts";
 import type { CaptureResult, Connection } from "../../src/shared/types.ts";
 import { type ChromeHarness, installChromeMock } from "./helpers/chrome-mock.ts";
@@ -78,6 +79,39 @@ async function load(seed?: (h: ChromeHarness) => void): Promise<ChromeHarness> {
   return harness;
 }
 
+// Every REAL timer a test schedules, so afterEach can cancel the ones still
+// pending. vi.resetModules() gives each test a fresh worker module, but the
+// previous one is not torn down: its timers keep running, and they reach
+// `chrome.*` through the global — which by then is the NEXT test's mock. The
+// quick-clip toast's 1.5 s badge restore (feedback.ts) is the one that bit: it
+// fired mid-way through a later rate-limit test and ran the old module's
+// syncQueueState against that test's queue and pause, adding a delayed alarm
+// write the test (rightly) says must not happen. Whether it landed inside that
+// test depended only on how long the tests between took, so it failed under
+// full-suite load and passed alone. Fake timers need no tracking: uninstalling
+// them drops whatever they still hold.
+const realSetTimeout = globalThis.setTimeout;
+const pendingRealTimers = new Set<ReturnType<typeof setTimeout>>();
+
+beforeEach(() => {
+  globalThis.setTimeout = ((
+    handler: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    const id = realSetTimeout(
+      (...a: unknown[]) => {
+        pendingRealTimers.delete(id);
+        handler(...a);
+      },
+      ms,
+      ...args,
+    );
+    pendingRealTimers.add(id);
+    return id;
+  }) as typeof setTimeout;
+});
+
 afterEach(() => {
   harness.restore();
   globalThis.fetch = originalFetch;
@@ -87,6 +121,11 @@ afterEach(() => {
   // exits before reaching that statement) does not leave Date/setTimeout faked
   // for every test that runs after it.
   vi.useRealTimers();
+  for (const id of pendingRealTimers) {
+    clearTimeout(id);
+  }
+  pendingRealTimers.clear();
+  globalThis.setTimeout = realSetTimeout;
 });
 
 describe("message routing — success shapes", () => {
@@ -182,10 +221,17 @@ describe("message routing — success shapes", () => {
     expect(res).toEqual({ kind: "recognition", ok: false, reason: "server_error" });
   });
 
-  test("resolve: an unrecognised page answers without a fetch", async () => {
+  // No resolve — an unrecognised page has no item. Paired, the ONE request is the
+  // roster read, so a summoned lane can be offered on a page no recogniser knows.
+  test("resolve: an unrecognised page reads the roster and nothing else", async () => {
     await load();
     harness.storage.set(CONNECTION_KEY, conn);
-    globalThis.fetch = vi.fn();
+    globalThis.fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ agents: ["huddle", "glossary"], version: "9.0.0" }), {
+          status: 200,
+        }),
+    );
 
     const res = await harness.emitMessage({
       kind: "resolve",
@@ -197,8 +243,10 @@ describe("message routing — success shapes", () => {
       ok: true,
       recognition: { ok: false, reason: "unknown-host" },
       outcome: { kind: "not-indexed", fetchable: false },
+      offeredLanes: ["glossary", "huddle"],
     });
-    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(globalThis.fetch).mock.calls[0]?.[0])).toMatch(/\/v1\/agents$/);
   });
 
   test("resolve: a recognised page GETs the address-bar URL and returns the outcome", async () => {
@@ -595,6 +643,63 @@ describe("message routing — success shapes", () => {
   });
 });
 
+describe("tag history — only extension pages write it", () => {
+  // Mirrored as a literal: a local const in tag-history-store.ts, not exported.
+  const TAG_HISTORY_KEY = "tag-history";
+
+  test("a popup clip's tags are remembered", async () => {
+    await load();
+    harness.storage.set(CONNECTION_KEY, conn);
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonRes(200, { id: "1", status: "created" }));
+
+    await harness.emitMessage({ kind: "clip", capture, tags: ["runbook", "ops"] });
+
+    expect(harness.storage.get(TAG_HISTORY_KEY)).toEqual({ v: 1, tags: ["runbook", "ops"] });
+  });
+
+  // Review focus: a page script cannot plant suggestions in the popup by
+  // sending its own `clip` through a content script.
+  test("a web page's clip is posted but its tags are never remembered", async () => {
+    await load();
+    harness.storage.set(CONNECTION_KEY, conn);
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonRes(200, { id: "1", status: "created" }));
+
+    const res = await harness.emitMessageFromTab({ kind: "clip", capture, tags: ["evil"] }, 4);
+
+    expect(res).toEqual({ kind: "clip", ok: true, status: "created", bookmarked: false });
+    expect(harness.storage.has(TAG_HISTORY_KEY)).toBe(false);
+  });
+
+  test("clear from Options (an extension page in a tab) removes the history", async () => {
+    await load();
+    harness.storage.set(TAG_HISTORY_KEY, { v: 1, tags: ["a"] });
+
+    const res = await harness.emitMessageFromExtensionTab({ kind: "tag-history-clear" }, 12);
+
+    expect(res).toEqual({ kind: "tag-history-clear", ok: true });
+    expect(harness.storage.has(TAG_HISTORY_KEY)).toBe(false);
+  });
+
+  test("clear from a web page is refused and keeps the history", async () => {
+    await load();
+    harness.storage.set(TAG_HISTORY_KEY, { v: 1, tags: ["a"] });
+
+    const res = await harness.emitMessageFromTab({ kind: "tag-history-clear" }, 4);
+
+    expect(res).toEqual({ kind: "tag-history-clear", ok: false });
+    expect(harness.storage.get(TAG_HISTORY_KEY)).toEqual({ v: 1, tags: ["a"] });
+  });
+
+  test("clear answers ok:false when the storage remove fails", async () => {
+    await load();
+    harness.storageRemove.mockRejectedValueOnce(new Error("storage unavailable"));
+
+    const res = await harness.emitMessageFromExtensionTab({ kind: "tag-history-clear" }, 12);
+
+    expect(res).toEqual({ kind: "tag-history-clear", ok: false });
+  });
+});
+
 describe("message routing — fail-closed on a thrown/rejected handler", () => {
   test("pair: a storage write failure after a successful confirm → server_error, never an unhandled rejection", async () => {
     await load();
@@ -836,12 +941,15 @@ describe("command route", () => {
 describe("quick clip — context menu + shortcut routes", () => {
   /** Seed the harness so a quick clip on a normal page runs end to end: a paired
    * connection, an active tab, a capture.js result, and a 200 from the gateway.
-   * The executeScript queue is: capture.js file inject → the capture func (whose
-   * result is read) → toast.js inject → the toast func. */
+   * The executeScript queue is: the content-type probe → capture.js file inject →
+   * the capture func (whose result is read) → toast.js inject → the toast func.
+   * The hotkey and menu read the target's live URL with `tabs.get` first. */
   function seedQuickClip(h: ChromeHarness, mode: "article" | "selection" = "article"): void {
     h.storage.set(CONNECTION_KEY, conn);
     h.tabsQuery.mockResolvedValue([{ id: 5, url: "https://ex.com/a", title: "A" }]);
+    h.tabsGet.mockResolvedValue({ url: "https://ex.com/a", title: "A" });
     h.executeScript
+      .mockResolvedValueOnce([{ result: "text/html" }])
       .mockResolvedValueOnce([{ result: undefined }])
       .mockResolvedValueOnce([
         {
@@ -861,7 +969,7 @@ describe("quick clip — context menu + shortcut routes", () => {
     await load();
 
     expect(harness.contextMenusRemoveAll).toHaveBeenCalled();
-    expect(harness.contextMenusCreate).toHaveBeenCalledTimes(6);
+    expect(harness.contextMenusCreate).toHaveBeenCalledTimes(7);
     const ids = harness.contextMenusCreate.mock.calls.map((c) => (c[0] as { id: string }).id);
     expect(ids).toEqual([
       "clip-page",
@@ -869,6 +977,7 @@ describe("quick clip — context menu + shortcut routes", () => {
       "show-related",
       "define-selection",
       "related-to-selection",
+      "still-used-selection",
       "add-passage",
     ]);
   });
@@ -882,7 +991,7 @@ describe("quick clip — context menu + shortcut routes", () => {
     await settle();
 
     expect(harness.contextMenusRemoveAll).toHaveBeenCalled();
-    expect(harness.contextMenusCreate).toHaveBeenCalledTimes(6);
+    expect(harness.contextMenusCreate).toHaveBeenCalledTimes(7);
   });
 
   test("clip-page command captures the active tab and posts a clip", async () => {
@@ -908,6 +1017,29 @@ describe("quick clip — context menu + shortcut routes", () => {
       expect.objectContaining({
         target: { tabId: 5 },
         args: [{ variant: "success", text: "Saved to Nimbus." }],
+      }),
+    );
+  });
+
+  test("clip-page with the remembered shape full captures full and the toast says so", async () => {
+    await load();
+    harness.storage.set("capture-shape", "full");
+    seedQuickClip(harness);
+    globalThis.fetch = vi.fn(async () => jsonRes(200, { id: "1", status: "created" }));
+
+    harness.emitCommand("clip-page");
+    await settle();
+
+    expect(harness.executeScript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { tabId: 5 },
+        args: ["article", "full", { interactive: true }],
+      }),
+    );
+    expect(harness.executeScript).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        target: { tabId: 5 },
+        args: [{ variant: "success", text: "Saved to Nimbus (full page)." }],
       }),
     );
   });
@@ -961,7 +1093,15 @@ describe("quick clip — context menu + shortcut routes", () => {
     seedQuickClip(harness);
     globalThis.fetch = vi.fn(async () => jsonRes(200, { id: "1", status: "created" }));
     // The connection read inside handleClip fails → the clip promise rejects.
-    harness.storageGet.mockRejectedValueOnce(new Error("storage boom"));
+    // Keyed, not the next read: the capture-shape read comes first now.
+    let failed = false;
+    harness.storageGet.mockImplementation(async (key: string) => {
+      if (key === CONNECTION_KEY && !failed) {
+        failed = true;
+        throw new Error("storage boom");
+      }
+      return { [key]: harness.storage.get(key) };
+    });
 
     harness.emitCommand("clip-page");
     await settle();
@@ -1074,6 +1214,7 @@ describe("quick clip — context menu + shortcut routes", () => {
     await load();
     harness.storage.set(CONNECTION_KEY, conn);
     harness.tabsQuery.mockResolvedValue([{ id: 5, url: "chrome://extensions", title: "X" }]);
+    harness.tabsGet.mockResolvedValue({ url: "chrome://extensions", title: "X" });
     harness.executeScript.mockClear();
     harness.setBadgeText.mockClear();
     globalThis.fetch = vi.fn();
@@ -1104,6 +1245,97 @@ describe("quick clip — context menu + shortcut routes", () => {
       }),
     );
     expect((harness.storage.get(CONNECTION_KEY) as Connection).stale).toBe(true);
+  });
+
+  describe("on a PDF tab", () => {
+    const PDF = "https://ex.com/paper.pdf";
+    const pdfWire = { id: "c1", status: "created", pages: 4, truncated: false };
+
+    /** A paired browser on a PDF tab: probe says application/pdf, then toasts. */
+    function seedPdf(h: ChromeHarness): void {
+      h.storage.set(CONNECTION_KEY, conn);
+      h.tabsQuery.mockResolvedValue([{ id: 5, url: PDF, title: "Paper" }]);
+      h.tabsGet.mockResolvedValue({ url: PDF, title: "Paper" });
+      h.executeScript
+        .mockResolvedValueOnce([{ result: "application/pdf" }])
+        .mockResolvedValue([{ result: undefined }]);
+    }
+
+    test("the hotkey posts the PDF route, never captures, and toasts the result", async () => {
+      await load();
+      seedPdf(harness);
+      globalThis.fetch = vi.fn(async () => jsonRes(200, pdfWire));
+
+      harness.emitCommand("clip-page");
+      await settle();
+
+      const calls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls as [string][];
+      expect(calls.map((c) => c[0])).toEqual(["http://127.0.0.1:8765/v1/clips/pdf"]);
+      expect(harness.executeScript).not.toHaveBeenCalledWith({
+        target: { tabId: 5 },
+        files: ["capture.js"],
+      });
+      expect(harness.executeScript).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          args: [{ variant: "success", text: "Saved PDF text to Nimbus (4 pages)." }],
+        }),
+      );
+      expect((harness.storage.get(CONNECTION_KEY) as Connection).lastClipAt).toBeTypeOf("number");
+    });
+
+    test("a 401 from the PDF post on the hotkey path marks the pairing stale", async () => {
+      await load();
+      seedPdf(harness);
+      globalThis.fetch = vi.fn(async () => jsonRes(401, { error: "unauthorized" }));
+
+      harness.emitCommand("clip-page");
+      await settle();
+
+      expect((harness.storage.get(CONNECTION_KEY) as Connection).stale).toBe(true);
+    });
+
+    test("a bookmark that queued reconciles the badge and the flush alarm", async () => {
+      await load();
+      seedPdf(harness);
+      harness.alarmsCreate.mockClear();
+      globalThis.fetch = vi.fn(async (url: unknown) => {
+        if (String(url).endsWith("/v1/clips/pdf")) {
+          return jsonRes(403, { error: "insufficient_scope" });
+        }
+        throw new Error("ECONNREFUSED");
+      });
+
+      harness.emitCommand("clip-page");
+      await settle();
+
+      expect(harness.storage.get(QUEUE_KEY)).toHaveLength(1);
+      expect(harness.setBadgeText).toHaveBeenCalledWith({ text: "1" });
+      expect(harness.alarmsCreate.mock.calls).toEqual([[FLUSH_ALARM, { periodInMinutes: 1 }]]);
+      expect(harness.executeScript).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          args: [{ variant: "offline", text: expect.stringContaining(QUEUED_TEXT) }],
+        }),
+      );
+    });
+
+    test("the palette's quick-clip route never probes or posts the PDF route", async () => {
+      await load();
+      seedPdf(harness);
+      globalThis.fetch = vi.fn(async () => jsonRes(200, { id: "1", status: "created" }));
+
+      await harness.emitMessageFromTab({ kind: "quick-clip", mode: "article" }, 5);
+      await settle();
+
+      const urls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.map((c) =>
+        String(c[0]),
+      );
+      expect(urls).not.toContain("http://127.0.0.1:8765/v1/clips/pdf");
+      // The first script run is capture.js, not the probe's argument-less func.
+      expect(harness.executeScript.mock.calls[0]?.[0]).toEqual({
+        target: { tabId: 5 },
+        files: ["capture.js"],
+      });
+    });
   });
 
   test("the add-passage menu item captures the CLICKED tab's selection and stores a passage", async () => {
@@ -2553,6 +2785,32 @@ describe("ambient surfacing", () => {
       expect(calls[0]?.args?.[2]).toEqual({ kind: "deploy" });
     });
 
+    test("ask-page opens the brief page for the sender's own tab", async () => {
+      await loadWorker();
+      await harness.emitMessageFromTab({ kind: "ask-page" }, 7);
+      await settle();
+      expect(harness.tabsCreate).toHaveBeenCalledTimes(1);
+      expect(harness.tabsCreate).toHaveBeenCalledWith({
+        url: "chrome-extension://mock/brief.html?tab=7",
+      });
+    });
+
+    test("ask-page ignores a tabId in the payload", async () => {
+      await loadWorker();
+      await harness.emitMessageFromTab({ kind: "ask-page", tabId: 99 }, 7);
+      await settle();
+      expect(harness.tabsCreate).toHaveBeenCalledWith({
+        url: "chrome-extension://mock/brief.html?tab=7",
+      });
+    });
+
+    test("ask-page with no sender tab opens nothing", async () => {
+      await loadWorker();
+      await harness.emitMessage({ kind: "ask-page" });
+      await settle();
+      expect(harness.tabsCreate).not.toHaveBeenCalled();
+    });
+
     test("palette-intent with no sender tab injects nothing", async () => {
       await loadWorker();
       await harness.emitMessage({ kind: "palette-intent", intent: { kind: "deploy" } });
@@ -2823,6 +3081,7 @@ describe("show-related context menu", () => {
       "show-related",
       "define-selection",
       "related-to-selection",
+      "still-used-selection",
       "add-passage",
     ]);
   });
@@ -2877,6 +3136,23 @@ describe("the selection context menus", () => {
     expect(hookCalls()).toHaveLength(2);
     const last = hookCalls().at(-1) as { args: unknown[] };
     expect(last.args[2]).toEqual({ kind: "selection", text: "canary", intent: "related" });
+  });
+
+  test("still-used delivers the selection as a still-used intent", async () => {
+    await load();
+    harness.executeScript.mockClear();
+    harness.executeScript.mockResolvedValue([{ result: true }]);
+
+    harness.emitMenuClick("still-used-selection", 42, "arn:aws:s3:::legacy");
+    await settle();
+
+    expect(fileCalls()).toEqual([]);
+    const [arg] = hookCalls() as Array<{ args: unknown[] }>;
+    expect(arg?.args?.[2]).toEqual({
+      kind: "selection",
+      text: "arn:aws:s3:::legacy",
+      intent: "still-used",
+    });
   });
 
   test("targets the RIGHT-CLICKED tab", async () => {
@@ -3031,6 +3307,139 @@ describe("C10 routing", () => {
   });
 });
 
+describe("N8.1 pre-review routing", () => {
+  const PR = "https://github.com/acme/web/pull/482";
+
+  test("prereview on a PR page posts the resolveUrl to the gateway", async () => {
+    // Before `load`: the worker's deps capture `fetch` at import.
+    globalThis.fetch = vi.fn(async () => jsonRes(429, {}));
+    await load();
+    harness.storage.set(CONNECTION_KEY, conn);
+    const res = await harness.emitMessage({ kind: "prereview", pageUrl: PR });
+    expect(res).toEqual({ kind: "prereview", ok: false, reason: "rate_limited" });
+    const [url, init] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe("http://127.0.0.1:8765/v1/prereview");
+    expect(JSON.parse(String(init.body))).toEqual({ url: PR });
+  });
+
+  test("prereview off a PR page answers not_a_pr_page without a request", async () => {
+    globalThis.fetch = vi.fn();
+    await load();
+    harness.storage.set(CONNECTION_KEY, conn);
+    const res = await harness.emitMessage({ kind: "prereview", pageUrl: "https://example.com/" });
+    expect(res).toEqual({ kind: "prereview", ok: false, reason: "not_a_pr_page" });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  test("a malformed prereview is refused, not routed", async () => {
+    await load();
+    expect(await harness.emitMessage({ kind: "prereview", pageUrl: "" })).toBeUndefined();
+  });
+
+  test("prereview: a storage read failure → server_error", async () => {
+    await load();
+    harness.storageGet.mockRejectedValueOnce(new Error("boom"));
+    expect(await harness.emitMessage({ kind: "prereview", pageUrl: PR })).toEqual({
+      kind: "prereview",
+      ok: false,
+      reason: "server_error",
+    });
+  });
+
+  test("prereview-dismiss persists the flag and answers ok", async () => {
+    await load();
+    const res = await harness.emitMessage({ kind: "prereview-dismiss" });
+    expect(res).toEqual({ kind: "prereview-dismiss", ok: true });
+    expect(harness.storage.get("prereview-hint-dismissed")).toBe(true);
+  });
+
+  test("prereview-dismiss: a storage write failure answers ok:false", async () => {
+    await load();
+    harness.storageSet.mockRejectedValueOnce(new Error("boom"));
+    expect(await harness.emitMessage({ kind: "prereview-dismiss" })).toEqual({
+      kind: "prereview-dismiss",
+      ok: false,
+    });
+  });
+});
+
+describe("N8.2 incident-record routing", () => {
+  const INCIDENT = "https://acmeco.pagerduty.com/incidents/PT4KHLK";
+
+  test("incident on a PagerDuty incident page asks the gateway with the resolveUrl", async () => {
+    // Before `load`: the worker's deps capture `fetch` at import.
+    globalThis.fetch = vi.fn(async () => jsonRes(429, {}));
+    await load();
+    harness.storage.set(CONNECTION_KEY, conn);
+    const res = await harness.emitMessage({ kind: "incident", pageUrl: INCIDENT });
+    expect(res).toEqual({ kind: "incident", ok: false, reason: "rate_limited" });
+    const [url, init] = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    const sent = new URL(url);
+    expect(`${sent.origin}${sent.pathname}`).toBe("http://127.0.0.1:8765/v1/incidents");
+    expect(sent.searchParams.get("url")).toBe(INCIDENT);
+    expect(new Headers(init.headers).get("Authorization")).toBe(`Bearer ${conn.token}`);
+  });
+
+  test("incident off an incident page answers not_an_incident_page without a request", async () => {
+    globalThis.fetch = vi.fn();
+    await load();
+    harness.storage.set(CONNECTION_KEY, conn);
+    const res = await harness.emitMessage({
+      kind: "incident",
+      pageUrl: "https://github.com/acme/web/pull/482",
+    });
+    expect(res).toEqual({ kind: "incident", ok: false, reason: "not_an_incident_page" });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  test("a 401 from the incident route marks the pairing stale", async () => {
+    globalThis.fetch = vi.fn(async () => jsonRes(401, { error: "unauthorized" }));
+    await load();
+    harness.storage.set(CONNECTION_KEY, conn);
+    const res = await harness.emitMessage({ kind: "incident", pageUrl: INCIDENT });
+    expect(res).toEqual({ kind: "incident", ok: false, reason: "unauthorized" });
+    await settle();
+    expect((harness.storage.get(CONNECTION_KEY) as Connection).stale).toBe(true);
+  });
+
+  test("a malformed incident request is refused, not routed", async () => {
+    await load();
+    expect(await harness.emitMessage({ kind: "incident", pageUrl: "" })).toBeUndefined();
+  });
+
+  test("incident: a storage read failure → server_error", async () => {
+    await load();
+    harness.storageGet.mockRejectedValueOnce(new Error("boom"));
+    expect(await harness.emitMessage({ kind: "incident", pageUrl: INCIDENT })).toEqual({
+      kind: "incident",
+      ok: false,
+      reason: "server_error",
+    });
+  });
+
+  test("incidents-hint-dismiss persists the flag and answers ok", async () => {
+    await load();
+    const res = await harness.emitMessage({ kind: "incidents-hint-dismiss" });
+    expect(res).toEqual({ kind: "incidents-hint-dismiss", ok: true });
+    expect(harness.storage.get("incidents-hint-dismissed")).toBe(true);
+  });
+
+  test("incidents-hint-dismiss: a storage write failure answers ok:false", async () => {
+    await load();
+    harness.storageSet.mockRejectedValueOnce(new Error("boom"));
+    expect(await harness.emitMessage({ kind: "incidents-hint-dismiss" })).toEqual({
+      kind: "incidents-hint-dismiss",
+      ok: false,
+    });
+  });
+});
+
 describe("egress routing", () => {
   test.each(["egress-window", "egress-verify", "egress-prove"])(
     "%s: not paired answers not_paired under its own kind, without a request",
@@ -3161,6 +3570,23 @@ describe("capture route", () => {
     });
     expect(res).toMatchObject({ kind: "capture", ok: true, capture: captured });
     expect((res as { preview: unknown }).preview).not.toBeNull();
+  });
+
+  test("a panel capture uses the remembered shape and the preview names it", async () => {
+    await load();
+    harness.storage.set("capture-shape", "full");
+    seedCapture(harness);
+    const res = await harness.emitMessageFromTab({ kind: "capture", pageUrl: PAGE }, 9);
+    expect(harness.executeScript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { tabId: 9 },
+        args: ["article", "full", { interactive: true }],
+      }),
+    );
+    expect(res).toMatchObject({ kind: "capture", ok: true, capture: { shape: "full" } });
+    const fields = (res as { preview: { fields: { label: string; value: string }[] } }).preview
+      .fields;
+    expect(fields.find((f) => f.label === "Mode")?.value).toBe("article (full page)");
   });
 
   // No sender tab means no page to capture. Fail closed with the vocabulary the

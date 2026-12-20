@@ -129,6 +129,57 @@ describe("agent-run-store", () => {
       }
     });
 
+    // A resource id is as unbounded as a term — anything selectable — so it shares
+    // the term's sub-budget and, like a term, never evicts an item.
+    it("counts resource subjects against the selection budget, never evicting an item", async () => {
+      await putRun(run("keep-me", "impact", NOW + 60_000), NOW);
+      const resourceRun = (ref: string) => ({
+        subject: { kind: "resource" as const, ref },
+        lane: "janitor" as const,
+        runId: `r_${ref}`,
+        state: { kind: "done" as const, brief: "B" },
+        expiresAtMs: NOW + 60_000,
+      });
+      await putRun(termRun("t0"), NOW + 1);
+      for (let i = 0; i < MAX_STORED_TERM_RUNS; i++) {
+        await putRun(resourceRun(`i-000${i}`), NOW + 10 + i);
+      }
+      expect(await getRun({ kind: "item", id: "keep-me" }, "impact", NOW)).not.toBeNull();
+      expect(await getRun({ kind: "term", term: "t0" }, "glossary", NOW)).toBeNull();
+      expect(await getRun({ kind: "resource", ref: "i-0000" }, "janitor", NOW)).not.toBeNull();
+    });
+
+    it("drops a malformed resource subject on read", async () => {
+      chrome.storage.local.set({
+        agentRuns: {
+          [realKey("resource", "i-0abc", "janitor")]: {
+            subject: { kind: "resource" },
+            lane: "janitor",
+            runId: "r",
+            state: { kind: "done", brief: "B" },
+            expiresAtMs: NOW + 1000,
+            writtenAtMs: NOW,
+          },
+        },
+      });
+      expect(await getRun({ kind: "resource", ref: "i-0abc" }, "janitor", NOW)).toBeNull();
+    });
+
+    it("round-trips a resource subject", async () => {
+      const subject = { kind: "resource" as const, ref: "arn:aws:s3:::x" };
+      await putRun(
+        {
+          subject,
+          lane: "janitor",
+          runId: "rr",
+          state: { kind: "done", brief: "B" },
+          expiresAtMs: NOW + 1000,
+        },
+        NOW,
+      );
+      expect(await getRun(subject, "janitor", NOW)).toMatchObject({ runId: "rr" });
+    });
+
     it("drops a malformed term subject on read", async () => {
       chrome.storage.local.set({
         agentRuns: {
@@ -302,6 +353,103 @@ describe("agent-run-store", () => {
       NOW,
     );
     expect(await getRun(subject, "impact", NOW)).toMatchObject({ runId: "run_file_impact" });
+  });
+
+  it("round-trips a summoned subject through storage", async () => {
+    await putRun(
+      {
+        subject: { kind: "summoned" },
+        lane: "huddle",
+        runId: "run_huddle",
+        state: { kind: "done", brief: "B" },
+        expiresAtMs: NOW + 1000,
+      },
+      NOW,
+    );
+    expect(await getRun({ kind: "summoned" }, "huddle", NOW)).toMatchObject({
+      runId: "run_huddle",
+    });
+  });
+
+  it("keeps a summoned excellence run and a summoned huddle run under distinct keys", async () => {
+    for (const [lane, runId] of [
+      ["huddle", "run_huddle"],
+      ["excellence", "run_excellence"],
+    ] as const) {
+      await putRun(
+        {
+          subject: { kind: "summoned" },
+          lane,
+          runId,
+          state: { kind: "done", brief: "B" },
+          expiresAtMs: NOW + 1000,
+        },
+        NOW,
+      );
+    }
+    expect(await getRun({ kind: "summoned" }, "huddle", NOW)).toMatchObject({
+      runId: "run_huddle",
+    });
+    expect(await getRun({ kind: "summoned" }, "excellence", NOW)).toMatchObject({
+      runId: "run_excellence",
+    });
+  });
+
+  it("drops a stored entry whose subject kind it does not know", async () => {
+    chrome.storage.local.set({
+      agentRuns: {
+        [realKey("nope", "", "huddle")]: {
+          subject: { kind: "nope" },
+          lane: "huddle",
+          runId: "r1",
+          state: { kind: "done", brief: "B" },
+          expiresAtMs: NOW + 1000,
+          writtenAtMs: NOW,
+        },
+      },
+    });
+    expect(await listRunning(NOW)).toEqual([]);
+    expect(await getRun({ kind: "nope" } as never, "huddle", NOW)).toBeNull();
+  });
+
+  // ONE summoned run can exist (its subject has no fields), so a larger budget for it
+  // adds a bounded 48 KB to the store's worst case — and a team of ten, five items a
+  // group, does not fit in 16 KB.
+  it("keeps a team-sized huddle answer that a page lane's budget would drop", async () => {
+    // Distinct, newest first: the shape the guard leaves, so its re-run on read
+    // (`sanitiseState`) changes nothing.
+    const five = () =>
+      Array.from({ length: 5 }, (_, i) => ({
+        title: "t".repeat(80),
+        snippet: "s".repeat(140),
+        service: "github",
+        modifiedAt: 10 - i,
+      }));
+    const contribution = {
+      who: "Ada",
+      prs: five(),
+      tickets: five(),
+      incidents: five(),
+      omitted: { prs: 0, tickets: 0, incidents: 0 },
+    };
+    const findings = {
+      kind: "huddle" as const,
+      query: { sinceMs: 1 },
+      contributions: Array.from({ length: 10 }, () => contribution),
+    };
+    expect(new TextEncoder().encode(JSON.stringify(findings)).length).toBeGreaterThan(16 * 1024);
+    await putRun(
+      {
+        subject: { kind: "summoned" },
+        lane: "huddle",
+        runId: "r",
+        state: { kind: "done", brief: "B", findings },
+        expiresAtMs: NOW + 1000,
+      },
+      NOW,
+    );
+    const got = await getRun({ kind: "summoned" }, "huddle", NOW);
+    expect(got?.state.kind === "done" && got.state.findings).toEqual(findings);
   });
 
   it("keys two files in one repo separately", async () => {

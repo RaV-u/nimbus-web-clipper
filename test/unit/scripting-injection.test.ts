@@ -13,6 +13,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   deliverIntent,
+  probeContentType,
   runCapture,
   showCue,
   showPalette,
@@ -48,7 +49,7 @@ function driveExecuteScript(onFiles?: (files: string[]) => void): void {
       return [{ result: undefined }];
     }
     const fn = injection.func as ((...args: unknown[]) => unknown) | undefined;
-    return [{ result: fn === undefined ? undefined : fn(...(injection.args ?? [])) }];
+    return [{ result: fn === undefined ? undefined : await fn(...(injection.args ?? [])) }];
   });
 }
 
@@ -102,7 +103,40 @@ describe("runCapture's injected body", () => {
 
     expect(await runCapture(7, "selection")).toEqual(capture);
     expect(nimbusCapture).toHaveBeenCalledWith("selection");
+    expect(nimbusCapture.mock.calls[0]).toHaveLength(1);
     expect(injectedFiles()).toEqual(["capture.js"]);
+  });
+
+  test("hands an article capture the requested shape as the second argument", async () => {
+    const article = { ...capture, mode: "article" as const };
+    const nimbusCapture = vi.fn((..._args: unknown[]) => article);
+    (globalThis as unknown as Record<string, unknown>)["__nimbusCapture"] = nimbusCapture;
+    driveExecuteScript();
+
+    expect(await runCapture(7, "article", "full")).toEqual({ ...article, shape: "full" });
+    expect(nimbusCapture).toHaveBeenCalledWith("article", "full", { interactive: true });
+  });
+
+  test("a page-returned shape is stripped on selection and overwritten on article", async () => {
+    (globalThis as unknown as Record<string, unknown>)["__nimbusCapture"] = (
+      m: string,
+    ): unknown => ({ ...capture, mode: m, shape: "full" });
+    driveExecuteScript();
+
+    const sel = await runCapture(7, "selection", "full");
+    expect("shape" in sel).toBe(false);
+    expect((await runCapture(7, "article", "readable")).shape).toBe("readable");
+  });
+
+  test("a page-returned fallback is stripped on selection and on the full shape, kept on readable", async () => {
+    (globalThis as unknown as Record<string, unknown>)["__nimbusCapture"] = (
+      m: string,
+    ): unknown => ({ ...capture, mode: m, fallback: "page" });
+    driveExecuteScript();
+
+    expect("fallback" in (await runCapture(7, "selection"))).toBe(false);
+    expect("fallback" in (await runCapture(7, "article", "full"))).toBe(false);
+    expect((await runCapture(7, "article", "readable")).fallback).toBe("page");
   });
 
   test("rejects when the page global returns something that is not a CaptureResult", async () => {
@@ -115,6 +149,18 @@ describe("runCapture's injected body", () => {
     driveExecuteScript();
 
     await expect(runCapture(7, "article")).rejects.toThrow();
+  });
+
+  test("rejects a result whose mode is not the one it asked for", async () => {
+    (globalThis as unknown as Record<string, unknown>)["__nimbusCapture"] = (): unknown => ({
+      ...capture,
+      mode: "article",
+    });
+    driveExecuteScript();
+
+    await expect(runCapture(7, "selection")).rejects.toThrow("capture failed");
+    (globalThis as unknown as Record<string, unknown>)["__nimbusCapture"] = (): unknown => capture;
+    await expect(runCapture(7, "article")).rejects.toThrow("capture failed");
   });
 });
 
@@ -151,6 +197,22 @@ describe("deliverIntent", () => {
     expect((mounted as unknown as { received: unknown[] }).received).toEqual([selection]);
     // Hook, mount, hook — the second hook call is what actually delivers.
     expect(funcInjections()).toHaveLength(2);
+  });
+
+  test("finds the open panel behind a decoy the page planted first under its id", async () => {
+    // getElementById returns only the FIRST match: a decoy ahead of the real
+    // host would hide its hook, and the re-injection that follows would CLOSE
+    // the open panel instead of handing it the intent.
+    const decoy = document.createElement("div");
+    decoy.id = PANEL_HOST_ID;
+    const { received } = mountPanelHost();
+    document.body.prepend(decoy);
+    driveExecuteScript();
+
+    await deliverIntent(7, selection);
+
+    expect(received).toEqual([selection]);
+    expect(injectedFiles()).toEqual([]);
   });
 
   test("treats a host whose hook is not a function as no panel at all", async () => {
@@ -245,5 +307,34 @@ describe("showPalette injected body", () => {
 
     expect(injectedFiles()).toEqual(["palette.js"]);
     expect(nimbusPalette).toHaveBeenCalledWith(init);
+  });
+});
+
+describe("probeContentType", () => {
+  test("returns the page's document.contentType via a self-contained func", async () => {
+    driveExecuteScript();
+    Object.defineProperty(document, "contentType", {
+      value: "application/pdf",
+      configurable: true,
+    });
+    try {
+      await expect(probeContentType(5)).resolves.toBe("application/pdf");
+    } finally {
+      Reflect.deleteProperty(document, "contentType");
+    }
+    expect(funcInjections()).toHaveLength(1);
+    expect(funcInjections()[0]?.target).toEqual({ tabId: 5 });
+  });
+
+  test("is null when the injection throws", async () => {
+    harness.executeScript.mockRejectedValue(new Error("Cannot access"));
+    await expect(probeContentType(5)).resolves.toBeNull();
+  });
+
+  test("is null when the result is not a string", async () => {
+    harness.executeScript.mockResolvedValue([{ result: 42 }]);
+    await expect(probeContentType(5)).resolves.toBeNull();
+    harness.executeScript.mockResolvedValue([]);
+    await expect(probeContentType(5)).resolves.toBeNull();
   });
 });

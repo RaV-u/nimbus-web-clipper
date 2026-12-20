@@ -8,7 +8,251 @@ Releases are tag-driven (`vX.Y.Z`); see [README](./README.md#releasing) and `pub
 
 ## [Unreleased]
 
+### Added
+
+- **Pages built from web components.** Apps that draw their screens inside
+  shadow DOM — ServiceNow's Next Experience, Salesforce Lightning in orgs that
+  use native shadow DOM, Home
+  Assistant, many in-house design systems — used to clip as a bookmark or as
+  their outer frame only, because their content was invisible to the clipper.
+  Now a page clip of such an app saves its main section, or all of its visible
+  text, as it does on any other page that is not an article, and the full-page
+  shape saves the same text in the order you see it. A page still drawing its
+  content when you clip is given its moment to finish there too. Parts another
+  extension or the page has deliberately sealed off (a password manager's
+  inline menu) are never read, and neither is the clipper's own panel.
+
+## [0.14.0] - 2026-12-15
+
+### Added
+
+- **Incident records on Monte Carlo alert pages.** On a Monte Carlo alert —
+  `getmontecarlo.com/alerts/<id>`, including the link a Monte Carlo
+  notification carries — the panel names the alert and shows the same Incident
+  record section it shows on a PagerDuty incident or a Sentry issue: the last
+  deployment before the data broke with its pull request and CI run, incidents
+  open at the same time, earlier ones on the same service, and what the record
+  could not see. It reads under the same `incidents` grant, and needs gateway
+  v12.9.0 or later, the first release that stores a Monte Carlo alert's page;
+  on v12.8.0 every Monte Carlo page reads as not indexed. Like a Sentry issue, a
+  Monte Carlo alert offers the issue questions, not *who's on call*.
+- **Incident records on Sentry issue pages.** On a Sentry issue your gateway
+  indexed — on `<org>.sentry.io`, or on a self-hosted Sentry you add in Options —
+  the panel names the issue and shows the same Incident record section it shows
+  on a PagerDuty incident: the last deployment before the error with its pull
+  request and CI run, incidents open at the same time, earlier ones on the same
+  service, and what the record could not see. Any page under the issue works,
+  such as one event; the gateway is asked about the issue itself, never the
+  event. It reads under the same `incidents` grant (gateway v12.8.0 or later),
+  so a browser that already shows PagerDuty records needs nothing new. A Sentry
+  issue offers the issue questions (*how did we get here*, *who should I talk
+  to*, *who owns this*), not *who's on call*, which needs a PagerDuty incident.
+- **Hard pages.** A page that is not an article — an admin console, a
+  homegrown wiki, a dashboard, a runbook in an app shell — used to be saved as
+  whatever the readable view guessed: often the menus and sidebar run together
+  with the content, sometimes just a footer or a cookie banner, and a bookmark
+  when it found nothing. Now the clip is the page's main section when the page
+  marks one, else the readable text when there is enough of it, else all of the
+  page's visible text; only a page with no text at all is a bookmark. Whether a
+  page is an article is the readable view's own test, the one Firefox uses to
+  offer Reader View; news, blogs and docs are clipped exactly as before. The
+  preview, the popup, the shortcut toast and the panel say which part was
+  saved. A page still rendering when you clip — nothing found yet, or a menu
+  drawn while the main content loads — is given a moment to finish (at most 3
+  seconds) and read again; a page with content is captured as fast as before.
+  Nothing on the page is clicked or changed. Research briefs never wait. Two
+  changes you may notice: an article written in short paragraphs inside a
+  page's main section is saved as that main section, with whatever else it holds
+  (comments, breadcrumbs); and a short post on a page that is not an article (an
+  outage notice, a status update) is saved as the main section or the page's
+  text, menus included, where it used to be saved as the article. Not yet:
+  content that loads as you scroll, sits behind a click, or lives in shadow DOM
+  or an iframe.
+
+- **Video transcripts.** Clipping a YouTube watch page, in either the readable
+  or the full-page shape, saves what is said in the video instead of the page's
+  comments or a bare bookmark. On any other page, a readable clip of a page that
+  has no readable article but whose video carries a captions track saves that
+  track's text; a page with an article keeps its article, and a full-page clip
+  never reads the track. The extension never downloads captions itself: it
+  presses YouTube's own *Show transcript* button, or turns the page's caption
+  track on out of sight, reads the text, and puts the page back as it was. The preview, the popup, the shortcut toast and the panel say the
+  clip is the video's transcript, and a transcript longer than the 16,384
+  characters Nimbus keeps is flagged before you send it. A YouTube video with
+  no transcript saves a bookmark, as before; another page's video with none
+  saves the page's text, as for any page with no article (below). Research briefs read a transcript
+  only when it is already open on the page; they never click in a tab you are
+  not looking at. Not yet: videos embedded from another site (Vimeo, Loom, a
+  YouTube embed), mobile YouTube, and choosing the language.
+
+- **PDF clips.** Clipping a tab that shows a web PDF (popup, hotkeys, right-click
+  menu) now asks your gateway to download the PDF and save its text, and reports
+  the page count. When it cannot (a sign-in wall, a scanned PDF, a gateway that
+  does not read PDFs yet, a missing permission) the page is saved as a bookmark
+  and the line says why. On a page the browser did not identify as a PDF (Firefox's
+  viewer on a URL without `.pdf`) the popup offers *Clip as PDF*. Local `file:`
+  PDFs and selections inside a PDF are not clipped. It needs gateway v12.8.0 or
+  later, and the browser needs the `pdf` scope:
+  run `nimbus clip scopes` to add it. Nothing about where the extension sends data
+  changes: your gateway does the download, the extension still talks only to it.
+
+- **Tag memory.** The popup's Tags field offers the tags you have used before as
+  chips, most recent first, narrowing as you type. Click one to add it. The
+  history is the last 50 tags you sent from the popup, kept only in this browser
+  (unpairing keeps it), and Options has a *Forget tag history* button under
+  *Where your data goes*.
+
+- **How are my services doing?** A new command in the palette asks your gateway
+  for its whole-scope services overview and shows it in the panel on any page:
+  the services it knows with their owners, recent change, DORA metrics, flags and
+  incidents, each section saying so in one line when the gateway could not answer
+  it. It is a local read on your own gateway: nothing is sent to teammates, and
+  nothing from the page goes along. It is offered only when your gateway
+  publishes the `excellence` agent (released in gateway 11.25.0).
+
+- **Full page vs. readable clips.** The popup has a *Readable* / *Full page*
+  control under *Clip page*, remembered as your default. *Full page* clips the
+  page's visible text (no scripts, styles or hidden elements) instead of what
+  Readability keeps, for dashboards, runbooks and wiki tables it handles badly.
+  The shortcut, the context-menu entry, the palette row and the panel's *Save a
+  copy* use your default too; selection clips, briefs and *Ask* are unchanged.
+  A full-page body is capped at 200,000 characters (the preview says when it was
+  cut), and re-clipping a page in the other shape updates the same item.
+
+- **Pre-review on pull requests.** On a GitHub, GitLab or Bitbucket pull request
+  your index holds, the panel has a *Pre-review* section that loads on its own:
+  the files that usually change together with the ones this pull request touches
+  (with example pull requests linked), your own past review notes on that
+  repository and the terms they keep raising, and how big this change is in lines
+  next to comparable merged pull requests. When the history is too thin to say,
+  the section says so instead of showing an empty list. Nothing is posted to the
+  pull request. It needs gateway 11.25.0 or later — an older gateway shows no
+  section at all — and a separate grant on the gateway:
+  `nimbus clip scopes <label> --set …,prereview`. Until you give it, the section
+  says so in one line with that command ready to copy; *Don't show this again*
+  hides the line, and *Explain when pre-review needs a separate grant* in Options
+  brings it back.
+
+- **Incident records on PagerDuty incident pages.** On a PagerDuty incident your
+  index holds, the panel has an *Incident record* section that loads on its own:
+  the incident's status, severity and open time, the service it belongs to, the
+  last deployment before it opened (marked as timing only, not a proven cause)
+  with the pull request and CI run behind it,
+  incidents open at the same time, earlier incidents on the same service, and
+  what the record could not see — including sources too stale to trust. Every
+  part the gateway skipped says why rather than showing an empty list. Nothing on
+  the page acknowledges or resolves the incident. It needs a gateway that offers
+  the narrow `incidents` scope (gateway v12.8.0 or later) and a separate grant:
+  `nimbus clip scopes <label> --set …,incidents`. Until you give it, the section
+  says so in one line with that command ready to copy; *Don't show this again*
+  hides the line, and *Explain when the incident record needs a separate grant*
+  in Options brings it back. A gateway without that scope shows no section at
+  all — the extension never asks for the broader `data` scope.
+
 ### Fixed
+
+- **A full offline queue no longer loses the newest clip.** When the browser's
+  storage is full, the offline queue now drops its oldest clips until the new
+  one fits, instead of dropping one and giving up — which matters now that a
+  full-page clip can be hundreds of kilobytes.
+
+- **The deploy-readiness verdict checks the page's own branch again.** Since
+  gateway 10.0.0 the verdict had been falling back to the service's default
+  branch (or saying CI was not checked) on almost every page, because the read it
+  took the branch from moved behind a scope the extension does not ask for. It
+  now takes the branch from the page lookup the panel already makes — gateway
+  10.13.0 or later — with no new request and no new grant. An older gateway falls
+  back as before.
+
+## [0.13.1] - 2026-12-07
+
+Firefox users get the 0.13.0 features with this release: Mozilla's add-on
+store refused the 0.13.0 upload, so 0.13.0 reached the Chrome Web Store only.
+
+### Fixed
+
+- **A gateway that answers and then stalls its body stream no longer hangs a
+  panel past the route's timeout.** `getJsonAt`/`postJsonAt` now bound the
+  whole exchange — headers and body alike — so every `readJson` caller falls
+  back the same way it already does on a dead connection, with no call-site
+  changes.
+
+## [0.13.0] - 2026-12-02
+
+### Added
+
+- **Ask about this page, in the panel.** The panel has an *Ask about this page*
+  section below its lanes: two questions the page earns (a PR's, an issue's, a
+  failed build's, or general ones), or your own, answered by your gateway right
+  there in the panel — no tab switch. It reads only the page the panel is open on,
+  searches your index only if you tick the box for that question, and picks a
+  running or finished answer back up when you reopen the panel on the same page.
+
+- **Is this resource still used?** Select a resource id or ARN on any page —
+  a cloud console, a ticket, a cost report — and right-click *Is this resource
+  still used?*, or pick it in the command palette. The panel asks your paired
+  teammates' gateways whether they have mentioned it lately and says who, and
+  when — or that none has, as a hint rather than a verdict. Nothing is cleaned up
+  from the browser. Something that isn't a resource id is refused before anything
+  is sent.
+
+- **What has my team been doing?** In the command palette (`Alt+Shift+K`), asks
+  your paired teammates' gateways for their recent pull requests, tickets and
+  incidents, and shows them in the panel — on any page, whenever your gateway
+  serves it. With no teammates paired, it says so and how to pair. It needs one
+  federation query run with `--namespace` at the terminal first; until then it
+  says no namespace is known.
+
+- **The Activity page names every kind of row your gateway records.** Chat posts,
+  model calls, connector actions, browser and generated-tool requests, extension
+  registry fetches and the gateway's own restarts and retention prunes each have
+  their own name, instead of "Other". An outside agent acting through your
+  gateway is shown by the name it gave, and an action linked to an incident or
+  approved by a standing rule says so.
+
+- **Ask about this page.** In the command palette (`Alt+Shift+K`), *Ask about
+  this page* opens a research brief with the page you are on already picked —
+  even on a site you have not granted page access to — and the cursor in the
+  question box. On a dashboard page, where there is no *Related items* row, it
+  is the palette's first row, so `Alt+Shift+K` then Enter now asks rather than
+  clips.
+
+### Changed
+
+- **New default shortcuts for the panel and for clipping a page: `Alt+Shift+O`
+  and `Alt+Shift+D`.** Current Chrome refuses `Alt+Shift+R` and `Alt+Shift+C`
+  for extensions, so on a new install neither shortcut did anything. A shortcut
+  you already set yourself is kept; Options → Shortcuts shows what your browser
+  bound.
+
+### Fixed
+
+- **The palette no longer undoes your click.** Clicking into page text while
+  the palette was open closed it, then put your earlier selection back over
+  the click (or under the start of a new drag). The click now wins.
+- **The panel always opens on the first press.** A page could put an element
+  with the panel's id on itself; the shortcut then only removed that element
+  and opened nothing, and the right-click entries could close an open panel
+  instead of using it. Every one is now removed or looked past.
+- **The command palette stays on screen in a narrow window.** With the panel
+  open in a window under 572px wide, the palette ran off the left edge; it now
+  centres instead.
+- Unpairing while a research brief is starting now stops it there: no further
+  page text is sent, and no run of the old pairing is kept or polled.
+- Research briefs explain a failure in plain words — "pair this browser in
+  Options", "your gateway is already writing three briefs" — instead of a raw code, and say
+  why each unread page could not be read.
+- A brief's "shortened to fit" note no longer disappears when the answer
+  arrives after you switched away from the brief page.
+- Pressing Escape to cancel an input method's candidate list no longer closes the
+  panel.
+
+- **The Activity page no longer calls things clients that are not.** A model, a
+  terminal session or a chat channel used to be shown as "another client", and
+  one that happened to share this browser's name could be counted as this
+  browser's own activity. Now only this browser's own requests count as yours.
+- **The activity summary in Options no longer counts gateway restarts and
+  retention prunes as outbound actions.**
 
 - **The Activity page no longer goes blank once a standing approval rule fires.**
   Gateways that can approve an action through a standing rule record it in the
@@ -61,6 +305,11 @@ Releases are tag-driven (`vX.Y.Z`); see [README](./README.md#releasing) and `pub
 - **"Define in Nimbus" opens the definition when the panel already shows one.**
   If you had collapsed the definition lane, defining a new term asked the
   question but left the lane closed. It now opens on the new answer.
+- **"Define in Nimbus" and "What's related to this?" follow you to the next
+  item.** After a single-page app moved you to a different pull request or
+  issue, both entries answered about the page the panel had first opened on.
+  They now re-read the page you are on. (Shipped in this release; this line was
+  added afterwards.)
 
 ## [0.11.0] - 2026-10-08
 
@@ -804,7 +1053,10 @@ silently or showing an empty result.
   extension storage; never logged, never placed in the page or popup/options
   DOM, and never returned to the UI. The pairing code is likewise never logged.
 
-[Unreleased]: https://github.com/nimbus-agent/nimbus-web-clipper/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/nimbus-agent/nimbus-web-clipper/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/nimbus-agent/nimbus-web-clipper/compare/v0.13.1...v0.14.0
+[0.13.1]: https://github.com/nimbus-agent/nimbus-web-clipper/compare/v0.13.0...v0.13.1
+[0.13.0]: https://github.com/nimbus-agent/nimbus-web-clipper/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/nimbus-agent/nimbus-web-clipper/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/nimbus-agent/nimbus-web-clipper/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/nimbus-agent/nimbus-web-clipper/compare/v0.9.0...v0.10.0

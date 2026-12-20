@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <!-- A late render: an animated loading line until window.__startLateRender(ms) adds the article
+     that much later. The first read finds nothing, so the capture waits; the loading line keeps the
+     page busy until the article lands, the wait sees it arrive, and the clip is the article.
+     The loading line is animated in JS (a DOM change every 200 ms) only so the settle wait spans the
+     test's 1,200 ms render; it is not a claim that every app's loader mutates the DOM — a CSS spinner
+     does not, and such a page may be read before its data arrives (a stated bound). -->
+  <meta charset="utf-8" />
+  <title>Late render fixture</title>
+  <meta name="nimbus-expect" content="article" />
+  <meta name="nimbus-expect-text" content="LATE-MARK" />
+</head>
+<body>
+  <div id="root"><p id="spinner">Loading</p></div>
+  <script>
+    // A loading indicator that animates, as an app's does: each tick is a DOM
+    // change, so a settle wait that starts while it runs keeps waiting.
+    const spinner = document.getElementById("spinner");
+    let dots = 0;
+    const ticker = setInterval(() => {
+      dots = (dots + 1) % 4;
+      spinner.textContent = `Loading${".".repeat(dots)}`;
+    }, 200);
+    // The test starts the render itself, so it can see the page still thin
+    // before it clicks Save: the content lands `ms` later, and when is recorded.
+    window.__startLateRender = (ms) => {
+      setTimeout(() => {
+        clearInterval(ticker);
+        document.getElementById("root").innerHTML = `
+          <article>
+            <h1>A late render</h1>
+            <p>LATE-MARK Local-first software keeps the primary copy of your data on your own machine, so the network becomes an optimisation rather than a dependency. When the connection drops, the work goes on.</p>
+            <p>A sync engine reconciles copies later. Conflicts are rare in practice, because most edits touch different parts of a document, and the ones that collide can be merged by rules the user understands.</p>
+            <p>Ownership follows from location. A file you hold can be read in twenty years without asking a vendor's permission, and a search over it never leaves the room.</p>
+            <p>Local-first software keeps the primary copy of your data on your own machine, so the network becomes an optimisation rather than a dependency. When the connection drops, the work goes on.</p>
+          </article>`;
+        window.__lateRenderedAt = Date.now();
+      }, ms);
+    };
+  </script>
+</body>
+</html>

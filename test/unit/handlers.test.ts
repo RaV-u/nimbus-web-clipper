@@ -1,6 +1,7 @@
 import { describe, expect, it, test, vi } from "vitest";
 import {
   type AgentRunDeps,
+  type ClipDeps,
   handleAgentRun,
   handleAgentState,
   handleCapture,
@@ -48,6 +49,7 @@ describe("handleCapture", () => {
     const res = await handleCapture(
       {
         captureTab: async () => ({ ok: true, capture }),
+        captureShape: async () => "readable",
         previewEnabled: async () => true,
         now: () => 1_700_000_000_000,
       },
@@ -65,10 +67,41 @@ describe("handleCapture", () => {
     }
   });
 
+  test("a transcript capture's preview says so", async () => {
+    const res = await handleCapture(
+      {
+        captureTab: async () => ({ ok: true, capture: { ...capture, transcript: "youtube" } }),
+        captureShape: async () => "readable",
+        previewEnabled: async () => true,
+        now: () => 1_700_000_000_000,
+      },
+      { kind: "capture", pageUrl: PAGE },
+      7,
+    );
+    expect(res.ok && res.preview?.notices).toEqual(["This is the video's transcript."]);
+  });
+
+  test("a fallback capture's preview says which part was saved", async () => {
+    const res = await handleCapture(
+      {
+        captureTab: async () => ({ ok: true, capture: { ...capture, fallback: "page" } }),
+        captureShape: async () => "readable",
+        previewEnabled: async () => true,
+        now: () => 1_700_000_000_000,
+      },
+      { kind: "capture", pageUrl: PAGE },
+      7,
+    );
+    expect(res.ok && res.preview?.notices).toEqual([
+      "No article found on this page. This is all of the page's visible text, menus included.",
+    ]);
+  });
+
   test("preview off → preview is null so the panel sends immediately", async () => {
     const res = await handleCapture(
       {
         captureTab: async () => ({ ok: true, capture }),
+        captureShape: async () => "readable",
         previewEnabled: async () => false,
         now: () => 1,
       },
@@ -82,6 +115,7 @@ describe("handleCapture", () => {
     const res = await handleCapture(
       {
         captureTab: async () => ({ ok: false, reason: "url-changed" }),
+        captureShape: async () => "readable",
         previewEnabled: async () => true,
         now: () => 1,
       },
@@ -99,6 +133,7 @@ describe("handleCapture", () => {
           seen = expected;
           return { ok: true, capture };
         },
+        captureShape: async () => "readable",
         previewEnabled: async () => false,
         now: () => 1,
       },
@@ -106,6 +141,47 @@ describe("handleCapture", () => {
       7,
     );
     expect(seen).toBe(PAGE);
+  });
+
+  test("an unreadable shape pref falls back to readable rather than refusing the save", async () => {
+    let asked: string | null = null;
+    const res = await handleCapture(
+      {
+        captureTab: async (_tabId, _expected, shape) => {
+          asked = shape;
+          return { ok: true, capture };
+        },
+        captureShape: async () => {
+          throw new Error("storage unavailable");
+        },
+        previewEnabled: async () => false,
+        now: () => 1,
+      },
+      { kind: "capture", pageUrl: PAGE },
+      7,
+    );
+    expect(asked).toBe("readable");
+    expect(res.ok).toBe(true);
+  });
+
+  test("captures in the stored shape and the preview's Mode row names it", async () => {
+    let asked: string | null = null;
+    const res = await handleCapture(
+      {
+        captureTab: async (_tabId, _expected, shape) => {
+          asked = shape;
+          return { ok: true, capture: { ...capture, shape } };
+        },
+        captureShape: async () => "full",
+        previewEnabled: async () => true,
+        now: () => 1,
+      },
+      { kind: "capture", pageUrl: PAGE },
+      7,
+    );
+    expect(asked).toBe("full");
+    const mode = res.ok ? res.preview?.fields.find((f) => f.label === "Mode")?.value : undefined;
+    expect(mode).toBe("article (full page)");
   });
 });
 
@@ -244,8 +320,10 @@ describe("handleClip", () => {
         },
         updateQueue: async (m) => m([]),
         nowMs: () => 1,
+        recordTags: async () => undefined,
       },
       { kind: "clip", capture, tags: [] },
+      false,
     );
     expect(res).toEqual({ kind: "clip", ok: false, reason: "not_paired" });
     expect(called).toBe(false);
@@ -261,8 +339,10 @@ describe("handleClip", () => {
         },
         updateQueue: async (m) => m([]),
         nowMs: () => 1,
+        recordTags: async () => undefined,
       },
       { kind: "clip", capture, tags: ["a"] },
+      false,
     );
     expect(postedTo).toBe("http://127.0.0.1:8765");
     expect(res).toEqual({ kind: "clip", ok: true, status: "created", bookmarked: false });
@@ -274,8 +354,10 @@ describe("handleClip", () => {
         postClip: async () => ({ ok: true, status: "created" }),
         updateQueue: async (m) => m([]),
         nowMs: () => 1,
+        recordTags: async () => undefined,
       },
       { kind: "clip", capture: { ...capture, readableFound: false }, tags: [] },
+      false,
     );
     expect(res).toEqual({ kind: "clip", ok: true, status: "created", bookmarked: true });
   });
@@ -286,8 +368,10 @@ describe("handleClip", () => {
         postClip: async () => ({ ok: false, reason: "unauthorized" }),
         updateQueue: async (m) => m([]),
         nowMs: () => 1,
+        recordTags: async () => undefined,
       },
       { kind: "clip", capture, tags: [] },
+      false,
     );
     expect(res).toEqual({ kind: "clip", ok: false, reason: "unauthorized" });
   });
@@ -367,8 +451,10 @@ describe("handleClip — offline queue", () => {
           return enqueued;
         },
         nowMs: () => 42,
+        recordTags: async () => undefined,
       },
       { kind: "clip", capture, tags: [] },
+      false,
     );
     expect(res).toEqual({ kind: "clip", ok: false, reason: "unreachable", queued: true });
     expect(enqueued).toHaveLength(1);
@@ -388,8 +474,10 @@ describe("handleClip — offline queue", () => {
           return queue;
         },
         nowMs: () => 1,
+        recordTags: async () => undefined,
       },
       { kind: "clip", capture, tags: [] },
+      false,
     );
     expect(res).toEqual({ kind: "clip", ok: false, reason: "rate_limited", queued: true });
     expect(queue).toHaveLength(1);
@@ -405,8 +493,10 @@ describe("handleClip — offline queue", () => {
           return m([]);
         },
         nowMs: () => 1,
+        recordTags: async () => undefined,
       },
       { kind: "clip", capture, tags: [] },
+      false,
     );
     expect(res).toEqual({ kind: "clip", ok: false, reason: "unauthorized" });
     expect(called).toBe(false);
@@ -422,11 +512,134 @@ describe("handleClip — offline queue", () => {
           return m([]);
         },
         nowMs: () => 1,
+        recordTags: async () => undefined,
       },
       { kind: "clip", capture, tags: [] },
+      false,
     );
     expect(res).toEqual({ kind: "clip", ok: false, reason: "payload_too_large" });
     expect(called).toBe(false);
+  });
+});
+
+describe("handleClip — remembering the tags it sent", () => {
+  type Outcome = Awaited<ReturnType<ClipDeps["postClip"]>>;
+
+  /** Deps whose post answers `outcome`, recording every `recordTags` call. */
+  function recordingDeps(
+    outcome: Outcome,
+    overrides: Partial<ClipDeps> = {},
+  ): { deps: ClipDeps; recorded: string[][]; order: string[] } {
+    const recorded: string[][] = [];
+    const order: string[] = [];
+    let queue: QueuedClip[] = [];
+    const deps: ClipDeps = {
+      getConnection: async () => conn,
+      postClip: async () => outcome,
+      updateQueue: async (m) => {
+        queue = m(queue);
+        order.push("queued");
+        return queue;
+      },
+      recordTags: async (tags) => {
+        recorded.push([...tags]);
+        order.push("recorded");
+      },
+      nowMs: () => 1,
+      ...overrides,
+    };
+    return { deps, recorded, order };
+  }
+
+  test.each(["created", "updated"] as const)("records the tags after a %s clip", async (status) => {
+    const { deps, recorded } = recordingDeps({ ok: true, status });
+    const res = await handleClip(deps, { kind: "clip", capture, tags: ["a", "b"] }, true);
+    expect(res).toMatchObject({ ok: true, status });
+    expect(recorded).toEqual([["a", "b"]]);
+  });
+
+  test.each(["unreachable", "server_error"] as const)(
+    "records the tags only after a %s clip's queue write lands",
+    async (reason) => {
+      const { deps, recorded, order } = recordingDeps({ ok: false, reason });
+      const res = await handleClip(deps, { kind: "clip", capture, tags: ["a"] }, true);
+      expect(res).toEqual({ kind: "clip", ok: false, reason, queued: true });
+      expect(recorded).toEqual([["a"]]);
+      expect(order).toEqual(["queued", "recorded"]);
+    },
+  );
+
+  test("records after a rate-limited clip is queued", async () => {
+    const { deps, recorded } = recordingDeps({
+      ok: false,
+      reason: "rate_limited",
+      retryAfterMs: 1_000,
+    });
+    await handleClip(deps, { kind: "clip", capture, tags: ["a"] }, true);
+    expect(recorded).toEqual([["a"]]);
+  });
+
+  test("records nothing when the queue write throws", async () => {
+    const { deps, recorded } = recordingDeps(
+      { ok: false, reason: "unreachable" },
+      {
+        updateQueue: async () => {
+          throw new Error("disk full");
+        },
+      },
+    );
+    await expect(handleClip(deps, { kind: "clip", capture, tags: ["a"] }, true)).rejects.toThrow(
+      "disk full",
+    );
+    expect(recorded).toEqual([]);
+  });
+
+  test.each(["unauthorized", "payload_too_large", "invalid_request"] as const)(
+    "records nothing on a terminal %s failure",
+    async (reason) => {
+      const { deps, recorded } = recordingDeps({ ok: false, reason });
+      await handleClip(deps, { kind: "clip", capture, tags: ["a"] }, true);
+      expect(recorded).toEqual([]);
+    },
+  );
+
+  test("records nothing when not paired", async () => {
+    const { deps, recorded } = recordingDeps(
+      { ok: true, status: "created" },
+      { getConnection: async () => null },
+    );
+    await handleClip(deps, { kind: "clip", capture, tags: ["a"] }, true);
+    expect(recorded).toEqual([]);
+  });
+
+  test("records nothing for a clip with no tags", async () => {
+    const { deps, recorded } = recordingDeps({ ok: true, status: "created" });
+    await handleClip(deps, { kind: "clip", capture, tags: [] }, true);
+    expect(recorded).toEqual([]);
+  });
+
+  test("records nothing when the sender may not remember tags", async () => {
+    const { deps, recorded } = recordingDeps({ ok: true, status: "created" });
+    await handleClip(deps, { kind: "clip", capture, tags: ["evil"] }, false);
+    expect(recorded).toEqual([]);
+  });
+
+  test("a rejecting recordTags does not fail the clip", async () => {
+    const { deps } = recordingDeps(
+      { ok: true, status: "created" },
+      { recordTags: () => Promise.reject(new Error("storage unavailable")) },
+    );
+    const res = await handleClip(deps, { kind: "clip", capture, tags: ["a"] }, true);
+    expect(res).toEqual({ kind: "clip", ok: true, status: "created", bookmarked: false });
+  });
+
+  test("a rejecting recordTags does not fail a queued clip", async () => {
+    const { deps } = recordingDeps(
+      { ok: false, reason: "unreachable" },
+      { recordTags: () => Promise.reject(new Error("storage unavailable")) },
+    );
+    const res = await handleClip(deps, { kind: "clip", capture, tags: ["a"] }, true);
+    expect(res).toEqual({ kind: "clip", ok: false, reason: "unreachable", queued: true });
   });
 });
 
@@ -659,22 +872,23 @@ describe("handleResolve", () => {
     });
   });
 
-  it("makes no gateway call for an unrecognised page", async () => {
+  // Unpaired: a token-bearing roster read is impossible, so no request at all and
+  // no `offeredLanes` — the response is exactly what it was before summoned lanes.
+  it("makes no gateway call for an unrecognised page when unpaired", async () => {
     let called = false;
     const res = await handleResolve(
       {
         getOrigins: async () => [],
-        getConnection: async () => ({
-          origin: "http://127.0.0.1:8765",
-          token: "t",
-          label: "MacBook",
-        }),
+        getConnection: async () => null,
         resolveItem: async () => {
           called = true;
           return { ok: false, reason: "server_error" };
         },
         readConnectorHealth: async () => null,
-        readAgentRoster: async () => ({ unavailable: true }),
+        readAgentRoster: async () => {
+          called = true;
+          return { unavailable: true };
+        },
         resolveFile: async () => ({
           ok: true as const,
           resolution: { kind: "unsupported" as const },
@@ -689,6 +903,48 @@ describe("handleResolve", () => {
       ok: true,
       recognition: { ok: false, reason: "unknown-host" },
       outcome: { kind: "not-indexed", fetchable: false },
+    });
+  });
+
+  // Paired: one roster read, so the palette and panel can offer a summoned lane on
+  // a page no recogniser knows — and still no resolve.
+  it("reads the roster, and only the roster, for an unrecognised page when paired", async () => {
+    let resolves = 0;
+    let rosterReads = 0;
+    const res = await handleResolve(
+      {
+        getOrigins: async () => [],
+        getConnection: async () => ({
+          origin: "http://127.0.0.1:8765",
+          token: "t",
+          label: "MacBook",
+        }),
+        resolveItem: async () => {
+          resolves++;
+          return { ok: false, reason: "server_error" };
+        },
+        readConnectorHealth: async () => null,
+        readAgentRoster: async (origin, token) => {
+          rosterReads++;
+          expect([origin, token]).toEqual(["http://127.0.0.1:8765", "t"]);
+          return { names: ["huddle", "glossary"], version: null };
+        },
+        resolveFile: async () => ({
+          ok: true as const,
+          resolution: { kind: "unsupported" as const },
+        }),
+      },
+      { kind: "resolve", pageUrl: "https://example.com/whatever" },
+    );
+
+    expect(resolves).toBe(0);
+    expect(rosterReads).toBe(1);
+    expect(res).toEqual({
+      kind: "resolve",
+      ok: true,
+      recognition: { ok: false, reason: "unknown-host" },
+      outcome: { kind: "not-indexed", fetchable: false },
+      offeredLanes: ["glossary", "huddle"],
     });
   });
 
@@ -2313,6 +2569,229 @@ describe("handleAgentRun — the glossary lane takes a term", () => {
       { kind: "term", term: "canary" },
       { kind: "term", term: "blast radius" },
     ]);
+  });
+});
+
+describe("handleAgentRun — a summoned lane takes nothing from the page", () => {
+  const conn = { origin: "http://127.0.0.1:8765", token: "t", label: "chrome", pairedAt: 0 };
+
+  function deps(seen: Array<{ agent: string; params: unknown }>, subjects: unknown[] = []) {
+    return {
+      getOrigins: async () => {
+        throw new Error("a summoned lane must not consult the recogniser's origins");
+      },
+      getConnection: async () => conn,
+      resolveItem: async () => {
+        throw new Error("a summoned lane must not resolve the page");
+      },
+      readAgentRoster: async () => ({ unavailable: true as const }),
+      invokeAgent: async (_o: string, _t: string, agent: string, params: unknown) => {
+        seen.push({ agent, params });
+        return { ok: true as const, runId: "r1" };
+      },
+      getRun: async () => null,
+      putRun: async (run: { subject: unknown }) => {
+        subjects.push(run.subject);
+      },
+    };
+  }
+
+  // The throwing deps are the assertion: no origins read, no resolve.
+  it("invokes huddle with an empty body on a page no recogniser knows", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    const subjects: unknown[] = [];
+    const res = await handleAgentRun(deps(seen, subjects), {
+      kind: "agent-run",
+      lane: "huddle",
+      pageUrl: "https://wiki.internal.example/runbooks/deploy",
+    });
+    expect(res.state).toEqual({ kind: "running", runId: "r1" });
+    expect(seen).toEqual([{ agent: "huddle", params: {} }]);
+    expect(subjects).toEqual([{ kind: "summoned" }]);
+  });
+
+  it("invokes excellence with an empty body on a page no recogniser knows", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    const subjects: unknown[] = [];
+    const res = await handleAgentRun(deps(seen, subjects), {
+      kind: "agent-run",
+      lane: "excellence",
+      pageUrl: "https://wiki.internal.example/runbooks/deploy",
+      itemId: "forged-1",
+    });
+    expect(res.state).toEqual({ kind: "running", runId: "r1" });
+    // Never `service`, `team` or `windowDays`.
+    expect(seen).toEqual([{ agent: "excellence", params: {} }]);
+    expect(subjects).toEqual([{ kind: "summoned" }]);
+  });
+
+  // The page reaches the gateway only as `pageUrl` on the message, which a summoned
+  // lane never reads — and a picked item id, were a forged message to carry one,
+  // is not forwarded either.
+  it("sends none of the message's page fields", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    await handleAgentRun(deps(seen), {
+      kind: "agent-run",
+      lane: "huddle",
+      pageUrl: "https://github.com/a/b/pull/1",
+      itemId: "gh-1",
+    });
+    expect(seen[0]?.params).toEqual({});
+  });
+
+  it("still needs a pairing", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    const res = await handleAgentRun(
+      { ...deps(seen), getConnection: async () => null },
+      { kind: "agent-run", lane: "huddle", pageUrl: "https://example.com" },
+    );
+    expect(res.state).toEqual({ kind: "failed", reason: "not_paired" });
+    expect(seen).toEqual([]);
+  });
+
+  // One team catch-up, not one per tab: the gateway fans out to every paired
+  // teammate, so a run started on page A must be the one page B polls.
+  it("shares one run across pages", async () => {
+    const stored: { subject: unknown; lane: string; state: unknown }[] = [];
+    const runDeps = {
+      ...deps([]),
+      putRun: async (run: { subject: unknown; lane: string; state: unknown }) => {
+        stored.push(run);
+      },
+    };
+    await handleAgentRun(runDeps, {
+      kind: "agent-run",
+      lane: "huddle",
+      pageUrl: "https://a.example/one",
+    });
+    const res = await handleAgentState(
+      {
+        ...runDeps,
+        getRun: async (subject: unknown, lane: string) =>
+          (stored.find(
+            (r) => JSON.stringify(r.subject) === JSON.stringify(subject) && r.lane === lane,
+          ) ?? null) as never,
+      },
+      { kind: "agent-state", lane: "huddle", pageUrl: "https://b.example/two" },
+    );
+    expect(res.state).toEqual({ kind: "running", runId: "r1" });
+  });
+});
+
+describe("handleAgentRun — a resource lane sends the ref and nothing else", () => {
+  const conn = { origin: "http://127.0.0.1:8765", token: "t", label: "chrome", pairedAt: 0 };
+  const REF = "arn:aws:s3:::legacy-reports";
+
+  function deps(seen: Array<{ agent: string; params: unknown }>, subjects: unknown[] = []) {
+    return {
+      getOrigins: async () => {
+        throw new Error("a resource lane must not consult the recogniser's origins");
+      },
+      getConnection: async () => conn,
+      resolveItem: async () => {
+        throw new Error("a resource lane must not resolve the page");
+      },
+      readAgentRoster: async () => ({ unavailable: true as const }),
+      invokeAgent: async (_o: string, _t: string, agent: string, params: unknown) => {
+        seen.push({ agent, params });
+        return { ok: true as const, runId: "r1" };
+      },
+      getRun: async () => null,
+      putRun: async (run: { subject: unknown }) => {
+        subjects.push(run.subject);
+      },
+    };
+  }
+
+  it("invokes janitor with exactly the ref, on a page no recogniser knows", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    const subjects: unknown[] = [];
+    const res = await handleAgentRun(deps(seen, subjects), {
+      kind: "agent-run",
+      lane: "janitor",
+      pageUrl: "https://console.aws.example/s3/buckets",
+      resourceRef: REF,
+    });
+    expect(res.state).toEqual({ kind: "running", runId: "r1" });
+    expect(seen).toEqual([{ agent: "janitor", params: { resourceRef: REF } }]);
+    expect(subjects).toEqual([{ kind: "resource", ref: REF }]);
+  });
+
+  it("forwards none of the message's other inputs", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    await handleAgentRun(deps(seen), {
+      kind: "agent-run",
+      lane: "janitor",
+      pageUrl: "https://github.com/a/b/pull/1",
+      resourceRef: REF,
+      itemId: "gh-1",
+      term: "canary",
+    });
+    expect(seen[0]?.params).toEqual({ resourceRef: REF });
+  });
+
+  it("still needs a pairing", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    const res = await handleAgentRun(
+      { ...deps(seen), getConnection: async () => null },
+      { kind: "agent-run", lane: "janitor", pageUrl: "https://example.com", resourceRef: REF },
+    );
+    expect(res.state).toEqual({ kind: "failed", reason: "not_paired" });
+    expect(seen).toEqual([]);
+  });
+
+  // Like `no_term`: the missing input is named first, even unpaired.
+  it("reports no_resource for a forged message without a ref, before pairing", async () => {
+    const seen: Array<{ agent: string; params: unknown }> = [];
+    const res = await handleAgentRun(
+      { ...deps(seen), getConnection: async () => null },
+      { kind: "agent-run", lane: "janitor", pageUrl: "https://example.com" },
+    );
+    expect(res.state).toEqual({ kind: "failed", reason: "no_resource" });
+    expect(seen).toEqual([]);
+  });
+
+  it("keeps two refs apart in the cache", async () => {
+    const subjects: unknown[] = [];
+    for (const ref of ["i-0aaa111", "i-0bbb222"]) {
+      await handleAgentRun(deps([], subjects), {
+        kind: "agent-run",
+        lane: "janitor",
+        pageUrl: "https://example.com",
+        resourceRef: ref,
+      });
+    }
+    expect(subjects).toEqual([
+      { kind: "resource", ref: "i-0aaa111" },
+      { kind: "resource", ref: "i-0bbb222" },
+    ]);
+  });
+
+  it("shares one ref's run across pages", async () => {
+    const stored: { subject: unknown; lane: string; state: unknown }[] = [];
+    const runDeps = {
+      ...deps([]),
+      putRun: async (run: { subject: unknown; lane: string; state: unknown }) => {
+        stored.push(run);
+      },
+    };
+    await handleAgentRun(runDeps, {
+      kind: "agent-run",
+      lane: "janitor",
+      pageUrl: "https://a.example/one",
+      resourceRef: REF,
+    });
+    const res = await handleAgentState(
+      {
+        ...runDeps,
+        getRun: async (subject: unknown, lane: string) =>
+          (stored.find(
+            (r) => JSON.stringify(r.subject) === JSON.stringify(subject) && r.lane === lane,
+          ) ?? null) as never,
+      },
+      { kind: "agent-state", lane: "janitor", pageUrl: "https://b.example/two", resourceRef: REF },
+    );
+    expect(res.state).toEqual({ kind: "running", runId: "r1" });
   });
 });
 

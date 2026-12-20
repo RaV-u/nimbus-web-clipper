@@ -41,6 +41,14 @@ bun run build          # → dist/chrome and dist/firefox
 
 Reload the extension from the browser's extensions page after each `bun run build`.
 
+**Shortcuts.** The checklists name the manifest's *suggested* keys: `Alt+Shift+O`
+(panel), `Alt+Shift+D` (clip page), `Alt+Shift+S` (clip selection) and
+`Alt+Shift+K` (palette). A browser keeps whatever a profile already bound, so a
+profile that loaded a build from before 0.13.0 may still hold the old
+`Alt+Shift+R` / `Alt+Shift+C`, or nothing. Before a pass, open Options →
+Shortcuts: it lists what the browser actually bound. Bind the suggested keys
+there (or at the browser's shortcuts page it names), or press what it shows.
+
 ## Manual verification — Slice 1 (pair and clip)
 
 Prereq: a Nimbus gateway running with `NIMBUS_HTTP_PORT` set; run `nimbus clip pair`
@@ -52,8 +60,10 @@ to get a code.
 2. **Clip article:** open a news/blog article → popup → add a tag → Clip page →
    "Saved to Nimbus". Re-clip → "Updated in Nimbus".
 3. **Clip selection:** select text → Clip selection → "Saved to Nimbus".
-4. **Bookmark fallback:** open an SPA/app page Readability can't parse → Clip page →
-   "Saved as a bookmark".
+4. **Bookmark fallback:** open an app page that has rendered no text at all (an
+   empty shell) → Clip page (with *Readable* selected) → "Saved as a bookmark". An
+   app page that does have text saves it instead — see "Manual verification —
+   Hard pages".
 5. **Restricted page:** on chrome://extensions → Clip page → "Nimbus can't clip
    browser system or store pages."
 6. **Offline:** stop the gateway → Clip page → "Can't reach Nimbus".
@@ -80,7 +90,7 @@ Prereq: paired (Slice 1) and the gateway has some indexed items.
 
 1. **Open from popup:** on an article, popup → **Show related** → the right-edge
    panel mounts and lists related items (title · service badge · snippet).
-2. **Open from hotkey:** press `Alt+Shift+R` → the same panel opens. Re-press →
+2. **Open from hotkey:** press `Alt+Shift+O` → the same panel opens. Re-press →
    it closes (toggle). Press again → opens; **Esc** closes it; the X button closes it.
 3. **Esc isolation:** on an app that uses Esc (e.g. GitHub command palette), opening
    the panel and pressing Esc closes only the panel.
@@ -143,7 +153,7 @@ the context menus are re-registered.
 
 1. **activeTab grant (do this first).** On a normal `https://` article, clip via the
    **context menu** (right-click → "Clip page to Nimbus") and then via the
-   **hotkey** (`Alt+Shift+C`). Both must show the "Saved to Nimbus." toast. If
+   **hotkey** (`Alt+Shift+D`). Both must show the "Saved to Nimbus." toast. If
    either shows *"Nimbus can't clip browser system or store pages."* on an ordinary
    page, the `activeTab` grant did not apply for that entry point and `tab.url` came
    back empty — the manifest declares `activeTab` but deliberately not `tabs`, so
@@ -153,7 +163,7 @@ the context menus are re-registered.
    in Nimbus.". Confirm it also lands in Nimbus (`nimbus search`).
 3. **Context menu — selection:** select text → right-click → "Clip selection to
    Nimbus" → toast; the clipped body is the selection, not the whole article.
-4. **Hotkeys:** `Alt+Shift+C` clips the page; with text selected, `Alt+Shift+S`
+4. **Hotkeys:** `Alt+Shift+D` clips the page; with text selected, `Alt+Shift+S`
    clips the selection. Both show the same toasts.
 5. **Nothing selected:** press `Alt+Shift+S` with no selection → "Select some text
    first." — nothing is sent to the gateway.
@@ -162,7 +172,7 @@ the context menus are re-registered.
    gateway drains it (Slice 3 behaviour is unchanged).
 7. **Unpaired:** unpair in Options → quick-clip → "Pair a browser first (Options)."
 8. **Restricted page:** on `chrome://extensions` (no page script possible) →
-   `Alt+Shift+C` → no toast; the toolbar badge flashes `!` for ~1.5s and then
+   `Alt+Shift+D` → no toast; the toolbar badge flashes `!` for ~1.5s and then
    **returns to the queue count** (queue something offline first to see it restore
    to a number rather than blank).
 9. **Toast lifecycle:** clip twice quickly → a single toast (not two stacked), its
@@ -208,7 +218,7 @@ resolved path reproducibly, run `bun run mock-gateway` and pair against
 `http://127.0.0.1:8765` — its mock resolve route always returns a `found` item.
 
 1. **Recognised, resolved:** open any GitHub PR (e.g.
-   `https://github.com/acme/web/pull/482`) and press `Alt+Shift+R`.
+   `https://github.com/acme/web/pull/482`) and press `Alt+Shift+O`.
    → The header reads `GitHub PR · acme/web #482` and names the resolved item.
    The Related lane is below it, collapsed/expandable.
 2. **Sub-tabs still resolve:** navigate to the PR's *Files changed* tab and reopen
@@ -216,7 +226,7 @@ resolved path reproducibly, run `bun run mock-gateway` and pair against
    as-is (it does no canonicalisation of its own) and the gateway's match ladder
    trims the sub-tab segment to find the PR, so the result may show as a
    closest, not exact, match.
-3. **Unrecognised:** open any news article and press `Alt+Shift+R`.
+3. **Unrecognised:** open any news article and press `Alt+Shift+O`.
    → *"Not a recognised Nimbus surface"*, and **the Related lane still renders**.
 4. **Gateway down:** stop the gateway and repeat step 1. → The surface line still
    shows (recognition is local); the header reports it can't reach Nimbus.
@@ -236,7 +246,7 @@ resolved path reproducibly, run `bun run mock-gateway` and pair against
    `/jira` are **not** recognised. This is deliberate: the prefix is carried
    verbatim into the resolve key.
 8. **Recognition works before any grant:** with no origin granted, steps 1–5 all
-   still work — the `Alt+Shift+R` gesture supplies `activeTab`.
+   still work — the `Alt+Shift+O` gesture supplies `activeTab`.
 9. **Grant / revoke, in BOTH Chrome and Firefox:** click **Grant page access** on
    a row. → The browser's permission prompt appears; accepting flips the row to
    **Revoke page access**; declining leaves it on **Grant** with the status
@@ -263,7 +273,7 @@ needed: `nimbus clip scopes <label> --set clip,briefs,resolve,fetch`, replacing
 the gateway.
 
 1. **Recognised, unindexed, fetchable:** open a GitHub PR the gateway's index
-   has never seen and press `Alt+Shift+R`. → The header reads "Not indexed."
+   has never seen and press `Alt+Shift+O`. → The header reads "Not indexed."
    with a **"Fetch this from GitHub"** button. Click it. → The header shows
    "Fetching from GitHub…", then settles into the `resolved` state naming the
    item once the gateway answers `indexed` and the panel re-resolves. Reopen the
@@ -307,7 +317,7 @@ in "Working…" long enough to make a manual pass flaky.
 
 1. **Expand a lane on a resolved PR:** open a GitHub PR the gateway resolves
    (e.g. via the mock gateway's `/sample`, or a real recognised, indexed PR)
-   and press `Alt+Shift+R`. → Below Related, three collapsed lanes read *"What
+   and press `Alt+Shift+O`. → Below Related, three collapsed lanes read *"What
    breaks if it lands"*, *"Who should review it"* and *"Why does this change
    exist"*. Expand *What breaks if it lands* or *Who should review it*. → It
    shows "Working…" briefly, then the brief as plain text (no bold, no links,
@@ -336,7 +346,7 @@ in "Working…" long enough to make a manual pass flaky.
 3. **Close and reopen the panel mid-run:** against a gateway slow enough to
    stay `running` for a few seconds (a real gateway with an LLM configured;
    the mock gateway is too fast for this step), expand a lane, then close the
-   panel (`Alt+Shift+R` or Esc) before it settles, and wait past however long
+   panel (`Alt+Shift+O` or Esc) before it settles, and wait past however long
    the run takes. Reopen the panel and expand the same lane again. → The
    finished brief appears immediately, because the run kept polling in the
    worker after the panel closed and the result was cached in
@@ -442,7 +452,7 @@ building so the context menu is re-registered.
 3. On `chrome://extensions` → the entry either does not appear or does
    nothing; no error surfaces.
 4. Options stage 2 lists every command (four, with the palette) with their real bindings.
-5. Deliberately rebind `Alt+Shift+R` to something else in the browser's
+5. Deliberately rebind `Alt+Shift+O` to something else in the browser's
    shortcut settings → Options reflects the change on reload.
 6. Unbind it entirely → Options shows **Not set**, and the context-menu route
    still opens the panel.
@@ -675,8 +685,9 @@ preflight computation over a real index.
 Prereq: paired, gateway running, page access granted on a repo you have bound
 or want to bind. The verdict's route (`preflight/deploy`) is on the gateway's
 public read-only table — no scope, no re-pairing, no `nimbus clip scopes`.
-`items/{id}` was too until gateway v10.0.0; on a newer gateway its 401 means the
-section names the branch it fell back to, or says CI was not checked. Step 3's
+The page's branch rides on the resolve answer the panel already has
+(`item.branch`, gateway v10.13.0+, under `resolve`); without it the section names
+the branch it fell back to, or says CI was not checked. Step 3's
 seeding is the exception: `services/resolve` is
 a bearer read under the `resolve` scope, so a browser paired before scopes
 existed gets the pasteable `nimbus clip scopes` line there, and the bind form
@@ -710,12 +721,13 @@ keeps its guess until the owner grants it.
    gateway too old to have it, falls back to the guess exactly as before — this
    route's absence changes nothing visible.
 4. **(human — needs a real gateway with a real repo indexed.)** Confirm the
-   `target_ref` ladder against a live checkout: open a PR on a gateway at
-   v10.0.0 or later and confirm the section does not claim to have checked it —
-   it names the binding's `defaultBranch`, or says CI was not checked. Forge PR
-   items carry no `metadata.branch` today, and that route now refuses this
-   client's tokenless read. The mock's `GET /v1/items/{id}` fixture answers both
-   as if neither were true, so only a real gateway can show this.
+   `target_ref` ladder against a live checkout: on a gateway at v10.13.0 or
+   later, open a PR or build page whose indexed item carries a branch and
+   confirm the verdict checked that branch (no "doesn't know this page's branch"
+   caveat); then one whose item has none (or a gateway older than v10.13.0) and
+   confirm the section names the binding's `defaultBranch`, or says CI was not
+   checked. The mock's resolve fixture carries `item.branch` whether or not a real
+   index would, so only a real gateway can show which items have one.
 5. <!-- e2e:deploy-risk --> <!-- e2e:deploy-risk-escalated --> (C11.1) On a
    gateway whose preflight answer carries the advisory `risk` block — there is
    no version floor; the block's presence is the signal, and an answer without
@@ -732,6 +744,117 @@ keeps its guess until the owner grants it.
    confirm a real risk block renders with four factors; on a moment the gateway
    scores elevated or higher with clean checks, confirm the verdict names risk.
    The mock serves the fixture it is handed and never computes a risk.
+
+## Manual verification — Pre-review on pull requests (N8.1)
+
+**Steps 1–3 run on every PR** (`test/e2e/prereview.e2e.ts`). What they cannot
+prove is a real `POST /v1/prereview` answer — the mock returns exactly the
+status and body a scenario hands it, never a brief computed over a real index.
+
+Prereq: paired, page access granted on a forge you have indexed. The route is a
+bearer-authed read over POST under its own `prereview` scope — not `agents` — so a
+browser paired before that scope existed gets the grant hint in step 2 until
+the owner runs `nimbus clip scopes`. There is no version floor: the route's
+presence is the capability signal.
+
+1. <!-- e2e:prereview-brief --> On a pull request the index holds, open the
+   panel. Once the header has resolved, a section headed **Pre-review** appears
+   on `pr` pages only: a size line ("Changes N lines — larger than P% of …"),
+   the areas that usually change together, each with its example pull requests
+   as links, your past review notes on this code with the words that recur in
+   them, and any gaps the gateway reported.
+2. <!-- e2e:prereview-scope-hint --> [With a device label `scopeCommand`
+   vouches for; a label it refuses gets the generic guidance instead of a
+   command. The Options toggle that brings the hint back is not driven.] On a
+   browser without the `prereview` grant, the section reads
+   "Pre-review needs a separate grant.", with **How to grant it** disclosing the
+   pasteable `nimbus clip scopes … prereview` command and a **Don't show this
+   again** button. Pressing it hides the section, and closing and reopening the
+   panel keeps it hidden. Options can bring the hint back.
+3. <!-- e2e:prereview-old-gateway --> Against a gateway without the route (a
+   plain 404), the panel shows no Pre-review section at all — no heading, no
+   error line.
+4. **(human — needs a real gateway with a pull request indexed and the
+   `prereview` grant.)** Open a real pull request and confirm the brief renders
+   as in step 1 — the proof that the real gateway's payload still passes the
+   client's guard, which the e2e only proves against the mock's fixture.
+5. **(human — needs a real gateway paired without the `prereview` grant.)**
+   Confirm the real 403 body produces the hint and command of step 2; run the
+   command, close and reopen the panel, and confirm the brief appears without
+   re-pairing.
+
+## Manual verification — Incident records (N8.2, N8.7, N8.8)
+
+**Steps 1–6 run on every PR** (`test/e2e/incident-record.e2e.ts`). What they
+cannot prove is a real `GET /v1/incidents` answer — the mock returns exactly the
+status and body a scenario hands it, never a record assembled over a real index.
+
+Prereq: paired, page access granted on your PagerDuty host (and, for steps 5
+and 10, on `*.sentry.io` or your self-hosted Sentry, added in Options; for steps
+6 and 11, on `getmontecarlo.com`). The route is a
+bearer-authed read under its own `incidents` scope — not `data` — so a browser
+paired before that scope existed gets the grant hint in step 2 until the owner
+runs `nimbus clip scopes`. There is no version floor: the route's presence is
+the capability signal. Monte Carlo pages are the exception that has a floor all
+the same: the gateway stores a Monte Carlo alert's page only from v12.9.0, so
+on v12.8.0 every Monte Carlo page reads as not indexed.
+
+1. <!-- e2e:incident-record --> On a PagerDuty incident the index holds, open
+   the panel. A section headed **Incident record** appears on incident pages
+   (and Sentry issue and Monte Carlo alert pages, steps 5 and 6) only: the
+   incident's headline, status and service, what changed before it
+   (deployment, pull request and CI run as links), incidents open at the same
+   time, earlier incidents on the service, and any gaps the gateway reported.
+2. <!-- e2e:incident-scope-hint --> [With a device label `scopeCommand`
+   vouches for; a label it refuses gets the generic guidance instead of a
+   command.] On a browser without the `incidents` grant, the section reads
+   "The incident record needs a separate grant.", with **How to grant it**
+   disclosing the pasteable `nimbus clip scopes … incidents` command and a
+   **Don't show this again** button. Pressing it hides the section, and closing
+   and reopening the panel keeps it hidden.
+3. <!-- e2e:incident-old-gateway --> Against a gateway without the route (a
+   plain 404), the panel shows no Incident record section at all — no heading,
+   no error line.
+4. <!-- e2e:incident-data-gate --> Against a gateway older than the `incidents`
+   scope, which refuses with `required: "data"`, the panel stays silent: no
+   section and no prompt to grant `data`.
+5. <!-- e2e:incident-sentry --> On a Sentry issue — or any page under it, such
+   as one event at `…/issues/<id>/events/<eventId>/` — the header reads
+   **Sentry issue · `<id>`**, the Incident record section appears as in
+   step 1, and the lanes are an issue's: no "Who’s on call and what changed".
+   The gateway is asked about the issue's own URL, never the event's.
+6. <!-- e2e:incident-montecarlo --> On a Monte Carlo alert —
+   `https://getmontecarlo.com/alerts/<uuid>`, or any page or query under it,
+   such as the `?utm_source=webhook` link a Monte Carlo notification carries —
+   the header reads **Monte Carlo alert · `<uuid>`** in lower case, the
+   Incident record section appears as in step 1, and there is no "Who’s on call
+   and what changed". The gateway is asked about the alert's own URL with its
+   UUID in lower case, whatever case the address bar shows.
+7. **(human — needs a real gateway with a PagerDuty incident indexed and the
+   `incidents` grant.)** Add the grant with
+   `nimbus clip scopes <label> --set clip,briefs,incidents` (keep the scopes the
+   device already has), open a real incident and confirm the record renders as
+   in step 1 — the proof the real payload passes the client's guard, which the
+   e2e only proves against the mock's fixture.
+8. **(human — needs a real gateway paired without the `incidents` grant.)**
+   Confirm the real 403 body produces the hint and command of step 2; run the
+   command, close and reopen the panel, and confirm the record appears without
+   re-pairing.
+9. **(human — needs a real gateway older than the `incidents` scope.)** Open an
+   incident page and confirm the panel shows nothing for the section and never
+   suggests granting `data`.
+10. **(human — needs a real gateway with Sentry synced, an issue the gateway
+    assembled a record for, and the `incidents` grant.)** Open that issue on
+    `<org>.sentry.io` (and, if you run one, on a self-hosted Sentry added in
+    Options) and confirm the record renders as in step 5 — the proof that the
+    page URL ladders onto the permalink the connector stored. An issue below the
+    gateway's qualifying severity reads as not assembled, which is correct.
+11. **(human — needs a gateway at v12.9.0 or later with Monte Carlo synced, an
+    alert the gateway assembled a record for, and the `incidents` grant.)**
+    Open that alert from a Monte Carlo notification link and confirm the record
+    renders as in step 6 — the proof that the page URL ladders onto the page the
+    connector stored. On a v12.8.0 gateway the same page reads as not indexed,
+    which is expected.
 
 ## Manual verification — Delivery metrics (C10.2)
 
@@ -1055,6 +1178,196 @@ bundle, and the real extension plumbing.
     an older gateway accepts the clip and drops them with no error. **[Same
     substitution as steps 9–10: driven through the
     panel's capture offer, which shares `shared/preview.ts` with the popup.]**
+13. <!-- e2e:capture-shape --> On a page with a sidebar, open the popup and
+    pick **Full page**, then clip: the clip is `article` mode and its body
+    includes the sidebar's text but no script or hidden text; pick
+    **Readable** and clip again: the sidebar is gone. Close and reopen the
+    popup: the choice is remembered. Repeat the Full page clip in Firefox: the
+    sidebar is kept, the script and hidden text are not. **[The e2e clips
+    through the panel's Save a copy (Playwright cannot clip from the popup,
+    whose active tab would be the popup itself) and checks the popup's memory
+    separately; the Firefox repeat is human-only.]**
+
+## Manual verification — Tag memory
+
+1. <!-- e2e:tag-memory --> After clipping a few pages with tags from the
+   popup, open the popup again: the tags you used appear as chips under
+   **Tags**, most recent first. Type a few letters: only matching chips stay.
+   Click one: it fills the field. Then open Options, stage 4, click **Forget
+   tag history**: the status reads "Tag history cleared." and a reopened popup
+   shows no chips. **[The e2e seeds the history from the service worker rather
+   than recording it from a clip.]**
+2. Not yet automated: clip a page with tags from the real popup, then reopen
+   it: those tags are suggested. A clip sent by the hotkey or right-click menu,
+   or the panel's *Save a copy*, records nothing. Repeat in Firefox: a popup
+   clip's tags are suggested, and *Forget tag history* reports cleared.
+
+## Manual verification — Video transcripts
+
+Prereq: paired. The YouTube steps (2–10) are **(not yet automated — CI cannot
+reach youtube.com; a suite would need a recorded copy of YouTube's watch-page
+markup, which goes stale as fast as the selectors do)**. When one fails because
+YouTube changed its markup, the fix is the `YT_SELECTORS` table in
+`src/capture/youtube-transcript.ts`, with the new check date.
+
+1. <!-- e2e:video-transcript --> On a page whose only content is a `<video>`
+   with a same-origin captions `<track>` (no article text), clip the page: the
+   clip is `article` mode and its body is the cue text, with no VTT markup
+   (`<v Speaker>` and the like are gone); the wire body carries no `transcript`
+   field; afterwards the track's `mode` is back to `disabled`. **[The e2e saves
+   through the panel's Save a copy (Playwright cannot clip from the popup), on
+   the mock gateway's `/sample-video` fixture, in Chromium only; the preview's
+   and the popup's transcript wording are covered by unit tests.]**
+2. On a YouTube video that has a transcript, with the description collapsed
+   and the transcript panel closed, click **Clip page** in the popup: the
+   buttons stay disabled while the status reads "Clipping…" (a few seconds at
+   most); the transcript panel opens and closes again and the description
+   collapses again by itself; the result reads "Saved the video's transcript to
+   Nimbus." and the item's text in Nimbus is what is said in the video, in
+   paragraphs, with no timestamps. Clip again: "Updated the video's transcript
+   in Nimbus.", with no 5 s wait — a re-clip of the same video in the same tab
+   accepts the panel's segments it read last time. With preview on, the preview says "This is the video's
+   transcript." and the Mode row reads `article (transcript)`.
+3. Collapsed description: before clipping, check in DevTools that
+   `#description #expand` has a non-zero size; right after it is clicked, the
+   **Show transcript** button (`ytd-video-description-transcript-section-renderer
+   button`) is present and laid out. If the button only appears later, the
+   capture finds none and saves a bookmark — that is a selector or timing fix.
+4. Segment selector: in DevTools, inside the open transcript panel, check which
+   of the two segment selectors matches — `ytd-transcript-segment-renderer
+   .segment-text` or the newer layout's `transcript-segment-view-model
+   .yt-core-attributed-string` (the newer one has never been seen live; if
+   neither matches, update the table).
+5. With the transcript panel already open before clipping: the clip reads it,
+   and the panel stays open afterwards.
+6. A video with no transcript (transcripts disabled, or captions only in the
+   player): the clip is a bookmark — "Saved as a bookmark." — not the page's
+   comments or recommendations, in both the Readable and the Full page shape.
+7. A long video (an hour or more): the preview carries "Nimbus keeps the first
+   16,384 characters (about the first 20 minutes)." and its excerpt line ends
+   "All of it is sent; Nimbus keeps the first 16,384."
+8. In the same tab, clip one video, then click through to another video and
+   clip again: the second clip is the **second** video's transcript, not the
+   first one's and not a bookmark. YouTube may reuse the panel's segment
+   elements between videos; if it does, the capture sees no new segments and
+   saves a bookmark. Check the address too: with preview on, the second clip's
+   URL row is the second video's address (`?v=` its own id), and so is the
+   Nimbus item's — never the first video's, even if YouTube left the first
+   video's `<link rel=canonical>` or `og:url` in the head.
+   With the panel left **open**: clip one video, reopen its panel by hand,
+   click through to another video with the panel still showing the first
+   video's segments, and clip: the first video's text is never saved as the
+   second's (the clip waits for the second video's segments, or saves a
+   bookmark). This holds only for segments a clip has read in this tab: a panel
+   opened by hand on the first video, never clipped, and carried open to the
+   second, cannot be told apart from the second's (a stated bound) — note what
+   YouTube does to the open panel on that navigation.
+9. Open a video's transcript panel by hand, close it, then clip (with no
+   earlier clip of that video in the tab): this is a stated bound — the
+   segments the panel still holds were not read by a clip, so they count as
+   stale, and the clip may wait about 5 s and save a bookmark. Note whether it
+   does; if YouTube re-renders the segments on reopening, the clip is the
+   transcript.
+10. Watch whether YouTube **replaces** the transcript panel element while it
+    loads (in DevTools, keep a reference to the panel and check `isConnected`
+    after the segments appear). If it does, a clip must still finish well within
+    5 s and save the transcript — the wait watches the panel's parent too, so a
+    swapped panel is followed. Separately, click through to the next video
+    while a clip waits: nothing is saved under the first video's address — the
+    result is the new page's bookmark (or, from the panel's Save, "You've moved
+    on — this panel is still about the page you opened it on.")
+11. Open three YouTube videos in tabs, none with the transcript panel open, and
+    ask a research brief over them from **Brief from open tabs…**: no tab's
+    transcript panel opens and nothing in those tabs is clicked; a tab whose
+    panel you had opened by hand before asking is read. **(not yet automated —
+    CI cannot reach youtube.com)**
+12. Repeat step 2 in Firefox. **(not yet automated — the e2e harness drives
+    Chromium only)**
+
+## Manual verification — Hard pages
+
+Prereq: paired. Default (Readable) capture shape.
+
+1. <!-- e2e:hard-pages --> Clip each page of the hard-pages corpus: a plain
+   article, and a blog post inside a `<main>` beside a related-posts sidebar,
+   save the article, without the sidebar; an app shell with a long link sidebar,
+   and an admin console whose only real paragraph is its legal footer, save their
+   `<main>` — without the sidebar, without the footer — and the confirm step
+   reads "No article found on this page. This is the page's main section." with
+   the Mode row `article (main section)`; a dashboard with no marked section, a
+   page whose `<main>` is thin, and one whose `<main>` is hidden each save the
+   page's visible text ("… This is all of the page's visible text, menus
+   included.", `article (whole page)`), never the hidden text; a page that
+   renders its article a moment after the clip starts saves that article, and
+   an app whose menu renders first and whose `<main>` fills in late saves the
+   `<main>` once it has — in both, the content lands well after the capture was
+   called, so only the settle wait saw it; an empty app shell saves the bookmark,
+   whose body is the page's description. Three pages built from web components:
+   a console whose `<main>` sits in an open shadow root saves that `<main>`,
+   without its nav; an app with no `<main>` saves the page's visible text, its
+   shadow text and the paragraph its slot places included and the light child no
+   slot renders left out; a page with a widget in a closed shadow root saves its
+   light text, never the closed root's. The wire body never carries `fallback`,
+   and the run prints `capture success N/M`, naming any fixture that failed.
+   **[The e2e saves through the panel's Save a copy (Playwright cannot clip from
+   the popup) on the mock gateway's `/hard/<slug>` fixtures, in Chromium only;
+   the popup's and the shortcut toast's wording are covered by unit tests.]**
+2. On a real internal tool with no article — an admin console, a homegrown wiki
+   page in an app shell, a dashboard — click **Clip page** in the popup: with
+   preview on, the confirm step names the part it is about to send (main section
+   or whole page) and the excerpt is the page's content, not its loading
+   skeleton; the result reads "Saved the page's main section to Nimbus." or
+   "Saved the page's text to Nimbus.", and clipping again reads "Updated …".
+   Reload the page and clip at once, while it is still rendering: the clip waits
+   (at most about 3 s) and saves the rendered content. Clip a real news article
+   or blog post: it saves the article, with no notice and no wait, as before.
+   Repeat in Firefox. **(human — needs a real internal tool, which CI cannot
+   reach)**
+3. On a page that keeps changing (a live clock or a ticker) with little text,
+   clip with the hotkey: the toast arrives about 3 s later, once, with the page's
+   text; on a page with an article, the toast arrives at once, as before.
+   **(not yet automated — a suite would need a fixture that mutates without end
+   and a timing assertion loose enough not to flake on a shared runner)**
+
+## Manual verification — PDF capture
+
+Needs gateway v12.8.0 or later (Nimbus#2432) and a browser with the `pdf`
+scope (`nimbus clip scopes`). Every step is "not yet automated — Playwright cannot
+clip from the popup or press a hotkey".
+
+1. Not yet automated — Playwright cannot clip from the popup or press a hotkey:
+   open a public PDF in Chrome and click **Clip page**: the status reads "Saved
+   PDF text to Nimbus (N pages)." and the button becomes **Update clip**. Clip it
+   again: "Updated PDF text…". With the preview on, a confirm shows the URL first.
+   With the hotkey, the toast says the same.
+2. Not yet automated — Playwright cannot clip from the popup or press a hotkey:
+   open an arXiv `/pdf/<id>` URL in Chrome and in Firefox. Chrome clips as above.
+   In Firefox Clip page shows the old error and a **Clip as PDF** button (click it
+   and the clip proceeds); Clip selection shows the old error only. The Firefox hotkey shows only the toolbar badge.
+3. Not yet automated — Playwright cannot clip from the popup or press a hotkey:
+   a PDF behind a sign-in: "This PDF needs a sign-in." followed by "Saved as a
+   bookmark."
+4. Not yet automated — Playwright cannot clip from the popup or press a hotkey:
+   a scanned PDF: "This PDF has no text to read (it may be a scan)." plus the
+   bookmark line.
+5. Not yet automated — Playwright cannot clip from the popup or press a hotkey:
+   against an older gateway (no route): "Your Nimbus doesn't read PDFs yet —
+   updating it adds PDF text." and a bookmark.
+6. Not yet automated — Playwright cannot clip from the popup or press a hotkey:
+   without the `pdf` scope: the line says Nimbus needs the pdf permission and the
+   popup shows the `nimbus clip scopes` command; the hotkey toast tells you to use
+   the toolbar button. A bookmark is saved either way.
+7. Not yet automated — Playwright cannot clip from the popup or press a hotkey:
+   open a local `file:` PDF and clip: "Nimbus can only clip PDFs from the web, not
+   ones saved on this computer." Nothing is saved. **Clip selection** on a web PDF
+   says to use Clip page. The palette's clip on a PDF tab still saves a bookmark.
+8. Not yet automated — Playwright cannot clip from the popup or press a hotkey:
+   clip a slow PDF (one that takes over 25 s to download) in Chrome and in
+   Firefox. Expect the timeout line ("Nimbus didn't answer in time — the PDF may
+   still be saved; check again in a minute.") and the item to appear in Nimbus
+   shortly after. Chrome stops a service worker whose `fetch()` takes over 30 s,
+   so the client gives up at 25 s; Firefox event pages have their own idle rules,
+   so record what happens there.
 
 ## Manual verification — Research briefs
 
@@ -1239,6 +1552,72 @@ build. Keys and clicks it sends are trusted input.
 14. **(covered by unit tests — not e2e)** Command routing (`open_palette` to
     the palette, not the panel) and the restricted-page badge: on a
     `chrome://` page the toolbar badge flashes and nothing is injected.
+15. **(human — the activeTab grant from a real shortcut)** On a site you have
+    NOT granted page access to, press `Alt+Shift+K` and choose *Ask about this
+    page*. The brief page opens in a new tab with that page ticked and the
+    question box open and focused. Type a question: the preview names the page.
+    Switch to another tab and back: the box is still open and focused. Run the
+    question: the page is captured although the site was never granted. Then
+    navigate the original tab to a different site that ALSO has no page-access
+    grant (a granted one keeps the tab readable) and reload the brief page:
+    the page is no longer ticked and the "can't be read any more" notice shows.
+    Do this in Chrome and in Firefox. (Playwright cannot press a `commands` key,
+    and injection grants no `activeTab`.)
+16. **(human — a real federation peer)** On a gateway with a teammate paired
+    (`nimbus team pair`), open the palette on any page — a recognised one and
+    one no recogniser knows — and choose *What has my team been doing?*. The
+    panel opens with that lane expanded, listing each teammate by name (or "A
+    paired teammate") with their pull requests, tickets and incidents, and no
+    links; a busy group ends "and N more". (The gateway asks only the namespaces
+    it has learned, so run one `--namespace` federation query at the terminal
+    first.) On a gateway with no teammate paired, the lane shows "no paired peers
+    — run `nimbus team pair`" exactly once, and no "No activity" line. On a
+    gateway that does not serve `huddle`, the row is absent. (Federation needs a second, paired gateway, which neither the mock
+    nor CI has.)
+17. <!-- e2e:excellence-lane --> On a page no recogniser knows, open the palette
+    on a gateway that publishes `excellence` and choose *How are my services
+    doing?*. The panel opens with that lane expanded, showing Services, Recent
+    change, DORA, Flags and Incidents sections (a section the gateway could not
+    answer shows its one-line reason instead), and nothing was sent but an empty
+    body. On a gateway that does not publish `excellence`, or whose roster
+    cannot be read, the row is absent. The real payload needs a live gateway,
+    which the mock stands in for.
+18. **(human — a real federation peer)** With a teammate paired, select a resource
+    id on any page — one their Nimbus mentions, and one it does not — right-click,
+    and choose *Is this resource still used?*. The panel opens with *Is “<id>”
+    still used?* expanded: "Still in use." with their name and how many days ago,
+    or "No teammate has mentioned it lately." with the window and the "hint, not
+    proof" line — and no button or link either way. Repeat from the palette
+    (`Alt+Shift+K`; the row sits after the page's own lanes, hinted "Asks your
+    paired teammates"). Select "my bucket": the lane refuses it and nothing is
+    sent. With no teammate paired: "Can't tell." and "no paired peers — run
+    `nimbus team pair`". With the panel closed, the right-click still opens it with
+    only that lane (no Definition lane). Do this in Chrome and in Firefox.
+
+## Manual verification — Ask about this page in the panel (1.1)
+
+The panel's *Ask about this page* section, below the lanes. It appears once
+the header has loaded, collapsed, and never runs on its own.
+
+1. <!-- e2e:ask-panel-1 --> With the brief page open in another tab, open the
+   panel on a page, expand *Ask about this page*, click a suggested question
+   (it fills the box and sends nothing), then *Ask*. The panel shows "Reading
+   this page…", then "Your gateway is writing the answer.", then the report —
+   with no *Save* button — and *Ask another*. One brief is created declaring
+   exactly that page, with index search off, and its text is fed. The brief
+   page shows what it showed before: a panel run is never broadcast to it.
+2. **(human — a site with no page-access grant)** On a site you have NOT
+   granted page access to, open the panel from the toolbar button and ask a
+   question. It answers: the toolbar click's `activeTab` grant is what lets the
+   worker read the tab. Do this in Chrome and in Firefox.
+   (Playwright cannot click the toolbar button, so no e2e run holds a real
+   `activeTab` grant.)
+3. **(covered by unit tests — not e2e)** A page script cannot turn on index
+   search, fill the question or send (untrusted events are ignored and the
+   checkbox reverts); typing a question never fires the page's single-key
+   shortcuts; a lane poll never disturbs a half-typed question; a re-read
+   resets the section; closing the panel stops its poll; and reopening the
+   panel on the same page picks a running or finished answer back up.
 
 ## Security check
 

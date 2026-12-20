@@ -39,4 +39,7 @@ export const FINDINGS_CSS = `
   .nimbus-findings__item-detail { display: block; font-size: 12px; opacity: 0.85; }
   .nimbus-findings__item-detail:empty { display: none; }
   .nimbus-findings__item-when { margin-left: 6px; font-size: 11px; opacity: 0.6; }
+  .nimbus-findings__contribution { margin: 0 0 12px; }
+  .nimbus-findings__person { margin: 0 0 4px; font-weight: 600; }
+  .nimbus-findings__verdict { margin: 0 0 6px; font-weight: 600; }
 `;

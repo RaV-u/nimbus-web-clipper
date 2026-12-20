@@ -8,8 +8,10 @@ import { gitlabRule } from "./gitlab.ts";
 import { jenkinsRule } from "./jenkins.ts";
 import { jiraRule } from "./jira.ts";
 import { linearRule } from "./linear.ts";
+import { montecarloRule } from "./montecarlo.ts";
 import { pagerdutyRule } from "./pagerduty.ts";
 import type { ProductRule } from "./rule.ts";
+import { sentryRule } from "./sentry.ts";
 
 /**
  * A `Record<Product, ProductRule>` rather than an array, so a product declared
@@ -25,7 +27,9 @@ export const RULE_BY_PRODUCT: Record<Product, ProductRule> = {
   jenkins: jenkinsRule,
   jira: jiraRule,
   linear: linearRule,
+  montecarlo: montecarloRule,
   pagerduty: pagerdutyRule,
+  sentry: sentryRule,
 };
 
 /**

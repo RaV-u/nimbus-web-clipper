@@ -108,9 +108,10 @@ in a node environment.
                     │  POST /v1/agents/{agent} · GET /v1/agents/runs/{id} · GET /v1/agents
                     │  /v1/briefs (5 routes) · /v1/egress (4 reads)
                     │  GET  /v1/services/resolve
+                    │  POST /v1/prereview  ← a read over POST, `prereview` scope
+                    │  GET  /v1/incidents?url=  ← `incidents` scope (never `data`)
                     │  GET  /v1/health · /v1/connectors              ← public, no token
                     │  GET  /v1/preflight/deploy                     ← public, no token
-                    │  GET  /v1/items/{id}          ← sent tokenless; `data` scope since v10.0.0
                     └───────────────────────┘
 ```
 
@@ -124,14 +125,19 @@ check that constant rather than this diagram when the two could disagree.
   `scripting`, `runtime`, `action`, `alarms`, `context-menus`, `commands`,
   `permissions`). The only module layer that imports WebExtension APIs.
 - **`src/capture/`** — page capture injected into the tab: `capture-in-page.ts`
-  (Readability / selection → `CaptureResult`) with a pure `fallback.ts`
-  (meta-description/URL bookmark when no readable content is found) and
+  (Readability / main section / full-page text / selection → `CaptureResult`) with a pure
+  `fallback.ts` (meta-description/URL bookmark when the page has no text to save),
+  `full-page.ts` (visible text, the thin measure, the full-page normaliser and cap),
+  `main-section.ts` (the page's marked main section), `settle.ts` (the wait for a
+  still-rendering page) and
   `page-meta.ts` (the page's own author/date/site metadata), plus the injected
   `toast` (result feedback) view.
 - **`src/panel/`** — the other injected surfaces: the related-items + agent-lane
   panel (`panel-in-page.ts`, pure `panel-view.ts`) with its per-lane findings
-  renderers (`findings/`, Phase C8) and its deploy-readiness section (`deploy/`,
-  Phase C10), and the ambient cue (`cue-in-page.ts`, pure `cue-view.ts`).
+  renderers (`findings/`, Phase C8), its deploy-readiness section (`deploy/`,
+  Phase C10), its Pre-review section (`prereview/`, N8.1) and Incident record
+  section (`incident/`, N8.2) with the scope hint they share (`scope-hint.ts`),
+  and the ambient cue (`cue-in-page.ts`, pure `cue-view.ts`).
 - **`src/popup/`**, **`src/options/`** — the toolbar popup (clip / clip-selection
   + tags + status + queue view, plus the never-clip-twice line: on open it sends
   one `clip-lookup` that the worker answers — for a valid http(s) URL on a
@@ -223,8 +229,7 @@ user," and the manual URL field never goes away.
 the only call without a bearer: pairing's own `POST /v1/clips/pair/confirm`
 cannot carry one, and `GET /v1/connectors` and C10's `GET /v1/preflight/deploy`
 carry none either, because upstream serves them on its public read-only table.
-`GET /v1/items/{id}` also carries none, though it left that table in gateway
-v10.0.0 — see "What a verdict's branch is based on". But the pairing request goes
+But the pairing request goes
 to an origin `handlePair` has just checked with `isLoopbackOrigin`, and the others
 go to the paired connection's origin, which passed that same check before it was
 ever stored.
@@ -269,6 +274,16 @@ orders overlapping writes within one service-worker lifetime, and MV3 runs
 exactly one service-worker instance at a time — across an eviction there is no
 chain, and no other writer alive to race with either.
 
+The chain orders the writes; it does not say whose response a mark belongs to.
+A reply that lands after a re-pair is the OLD pairing's, so `markStale` and
+`markClipSuccess` take an optional `sentWith` (`{ origin, token }`), compared
+against the record read inside the chain: on a mismatch the mark writes
+nothing. `postClipPaced`'s 401 and every PDF-clip mark (`postClipPdfTracked`,
+the bookmark fallback, which pins one read of the pairing for its post) pass
+it, and `carriesUnauthorized` skips `clip-pdf` replies, whose 401 was already
+noted that way. The `respond` wrap and `clipThenReply`'s success marker still
+mark whatever is stored — they never see the request's token.
+
 ### Staged Options: locking is for never-configured, never for broken
 
 `stagesFrom` (`src/options/setup-view.ts`) drives four ordered Options
@@ -293,7 +308,7 @@ silent failure this ordering exists to end.
 ## The clip pipeline
 
 One pipeline serves **both** entry points — the popup's `clip` message and the
-quick-clip route (context menu / `Alt+Shift+C` hotkey). Both build the same
+quick-clip route (context menu / `Alt+Shift+D` hotkey). Both build the same
 `clipDeps`, call the same `handleClip` and reconcile through the same
 `reconcileAfterClip`, so their behavior can never drift.
 
@@ -301,8 +316,8 @@ quick-clip route (context menu / `Alt+Shift+C` hotkey). Both build the same
 gesture (popup button │ context menu │ hotkey)
       │
       ▼
-capture-in-page.ts  ──►  CaptureResult { url, canonicalUrl?, canonicalRejected?, source?, title, mode, body, readableFound }
-      │                    (Readability, or fallback.ts bookmark; page-meta.ts for source)
+capture-in-page.ts  ──►  CaptureResult { url, canonicalUrl?, canonicalRejected?, source?, title, mode, body, readableFound, shape?, transcript?, fallback? }
+      │                    (a video transcript, Readability, the main section or page text, full-page text, or fallback.ts bookmark; page-meta.ts for source)
       ▼
 handleClip(deps)  ──►  clip.ts builds ClipPayload  ──►  postClip → gateway POST /v1/clips
       │
@@ -330,7 +345,7 @@ on `CaptureResult` that is **page-controlled and unbounded**:
 [`buildClipPayload`](../src/shared/clip.ts) rebuilds it from the five known
 fields under the gateway's own caps (`buildClipSource`), and nothing forwards the
 object the page returned. That is the client half of the gateway's **I32** rule,
-and it is why the `source` rung in all three cross-boundary guards
+and it is why the `source` rung in both cross-boundary guards
 (`isSourceShape`) is deliberately shallow: a malformed byline is dropped during
 the rebuild rather than costing the user the whole capture — and at the offline
 queue, where `clip-queue-store.ts` reads with `value.filter(isQueuedClip)`, a
@@ -340,12 +355,563 @@ gateways drop it with no error. That is a floor from an old release line — the
 gateway's own version has since passed **7.5.0** — not a claim that 2.12.0 is
 recent.
 
+### Two page shapes: readable and full page
+
+An `article` capture has two shapes, `CaptureShape = "readable" | "full"`
+(`src/shared/types.ts`). **Readable** is Readability on a clone of the page, then
+the fallback chain ([Hard pages](#hard-pages)). **Full page** is the live `document.body.innerText`
+(read through open shadow roots when the page has any — see [Hard pages](#hard-pages)), run
+through the pure `normaliseFullPageText` in
+[`full-page.ts`](../src/capture/full-page.ts) (C0 controls and DEL stripped, line endings to `\n`, runs of
+spaces/tabs to one space, spaces around a newline dropped, three or more newlines
+to two, trimmed). `innerText` follows layout, so `<script>`, `<style>` and
+`display:none` text stay out; a `null` body, a body that is not rendered (the HTML
+standard makes `innerText` return `textContent` there, scripts included — the
+check also covers a hidden `<html>` and uses `checkVisibility` when present) or
+text that is empty after normalising falls through to the same fallback chain, so
+a full-page clip reports `readableFound: false` only when the page truly had no
+text. It exists for the pages Readability keeps the wrong block of or nothing from
+(dashboards, runbooks, wiki tables).
+
+- **Sent as `article`.** The locked contract accepts `mode: "article" |
+  "selection"` only, and an `article` clip's identity is its canonical URL alone,
+  so re-clipping a page in the other shape *updates the same item* — one page, one
+  clip, the latest shape wins. `shape` is never in `ClipPayload`;
+  `buildClipPayload` does not copy it.
+- **Capped at 200,000 characters** (`MAX_FULL_PAGE_CHARS`, `src/shared/types.ts`).
+  The gateway answers a request over 1 MiB with a terminal, unqueued `413`; 200,000
+  UTF-16 units is at most ~600 KB at 3 UTF-8 bytes each (a surrogate pair is two
+  units for four bytes), and the normaliser strips control characters and turns
+  lone surrogates into U+FFFD, so none costs a 6-byte JSON escape — leaving room
+  for metadata, and far more than the store keeps. The cap never splits a
+  surrogate pair (it keeps the pair whole, one unit over), and a capped body ends
+  with `…`; so a capped body is always longer than the cap and an uncapped one
+  never is, which is how the preview's "Cut" row tells them apart.
+- **The worker sets the shape, not the page.** `runCapture(tabId, mode, shape, opts?)`
+  attaches the shape it *requested* to an `article` result and omits it on
+  `selection`. There is one `isCaptureResult` (`src/shared/messages.ts`), imported
+  by `src/browser/scripting.ts`; it accepts `shape` absent or a valid value.
+- **Known bounds.** Top frame only (no `allFrames`), so iframe content is not
+  captured; only the DOM as currently rendered (a virtualised list yields what is
+  on screen); rendered `aria-hidden` text such as icon ligatures is kept; a browser
+  PDF viewer has no text body, so a PDF is routed away from capture to the
+  gateway's PDF route ([PDF capture](#pdf-capture)) and only reaches the URL
+  bookmark when that route cannot help; the panel's and the palette's clip on a
+  PDF tab still bookmark.
+- **Who reads the remembered default** ([`capture-shape-pref.ts`](../src/background/capture-shape-pref.ts),
+  key `capture-shape`, any other stored value reads `readable`, as does a failed
+  read): the popup's "Clip page" (its Readable / Full page control writes the
+  default), `quickClip(…, "article")` — shortcut, context menu and palette — and
+  the panel's "Save a copy" / "Update this copy". **Never** the pref: `selection`
+  clips, research briefs and the panel's Ask (`briefDeps.capture` and
+  `panelBriefDeps.capture` are always `readable`) — a brief source is research
+  text, and the toggle is about what a *clip* stores. The preview's Mode row reads
+  `article (full page)` /
+  `article (readable)`, and the quick-clip toast adds "(full page)" to a created or
+  updated result.
+
 The gateway's status codes are mapped to a small, closed set of typed reasons in
 [`gateway-client.ts`](../src/background/gateway-client.ts): `unreachable`,
 `unauthorized`, `rate_limited` (429 + `Retry-After`), `payload_too_large` (413),
 `invalid_request` (400), `server_error`. **The distinction between transient and
 terminal is the whole game** — it decides whether a failed clip is queued for
 retry or reported and dropped.
+
+### Tag memory: the worker writes, the popup reads
+
+The popup's Tags field offers the user's own recent tags back as chips. The
+history is the key `tag-history` in `chrome.storage.local`, `{ v: 1, tags: string[] }`,
+most recent first, capped at 50; at most 8 are offered.
+
+- **One predicate, on write and on read.** `isRememberableTag`
+  ([`tag-history.ts`](../src/shared/tag-history.ts)): a string of 1-64 characters,
+  equal to its trim, with no comma and no control, format/bidi or line/paragraph
+  separator character. `parseTagHistory` re-applies it to what storage returns
+  (type narrow, runtime wide), so a hand-edited value reads as at most 50 valid
+  tags. A longer or odd tag is still sent with its clip; it is just not remembered.
+  Tags dedupe case-sensitively, because the gateway stores them verbatim.
+- **Only the worker writes.** [`tag-history-store.ts`](../src/background/tag-history-store.ts)
+  keeps one `createWriteChain()`, and the chain is in-memory and per-context, so a
+  second writer would lose updates. `recordTags` reads storage directly rather than
+  through `readTagHistory`: a failed read must abort the write, not overwrite the
+  history with a merge onto nothing. Array order is the recency (no timestamps): a
+  clip's tags go to the front in the order sent, their older copies removed.
+  `clearTagHistory` removes the key rather than setting an empty value, so it
+  works even when storage is full. The popup reads through the storage seam, as
+  `getCaptureShape` does, never `sendMessage`. Unpair keeps the history; it is the
+  user's vocabulary, not the gateway's data.
+- **When it records.** `handleClip` records after `created` / `updated`, and after
+  the queue write resolves for a queued clip. It is awaited (the MV3 worker must
+  not suspend first) inside `.catch(() => undefined)`, so it can never fail a
+  clip. Validation errors, 413, other failures and a throwing queue write record
+  nothing.
+- **Only extension pages record or clear.** The message seam's `SenderInfo` carries
+  `isExtensionPage` next to `tabId`: the sender's URL starts with
+  `chrome.runtime.getURL("")`. A tab id cannot tell the two apart, because Options
+  opens in a tab and its messages carry one. A `clip` from a content script (the
+  panel) never records, whatever tags it sends, and the quick-clip path passes
+  `false`. The `tag-history-clear` message (Options' *Forget tag history*, Stage 4)
+  is refused from anything else.
+- **Matching** ([`tag-suggestions.ts`](../src/popup/tag-suggestions.ts)):
+  `suggestTags` and `appendTag` share one matcher (the trailing fragment, trimmed
+  and lower-cased with `toLowerCase`, is empty or a prefix of the tag). The popup
+  reads history once per `DOMContentLoaded`, discards a stale read by generation,
+  renders from the live field value, and disables the chips with the composer.
+- **Why not tags from related items.** `POST /v1/clips/related` returns no tags
+  and no other route the client may call exposes an item's, so that half waits for
+  the gateway ([ROADMAP](../ROADMAP.md)).
+
+### Video transcripts
+
+A page clip of a video page saves what is said in the video. Client only: the
+gateway sees an ordinary `article` clip. The readers are
+[`youtube-transcript.ts`](../src/capture/youtube-transcript.ts) (YouTube's own
+transcript panel), [`html5-track.ts`](../src/capture/html5-track.ts) (a page's
+`<track>` captions) and [`transcript-text.ts`](../src/capture/transcript-text.ts)
+(cue cleaning and paragraphs), all bundled into `capture.js`.
+
+- **The page loads its own captions (owner's rule).** The extension never fetches
+  a caption file: no `fetch`, no XHR, no `<track src>` it invents, so the loopback
+  gateway stays its only network destination. It asks the page to load what the
+  page already offers: it switches a page-declared caption track from `disabled`
+  to `hidden` (the browser then loads the track's file, as if the user had picked
+  it in the player), or it clicks YouTube's own *Show transcript* button (YouTube's
+  code then loads the transcript, as for the user's click). The page is left as it
+  was found, on every exit: the track's `mode` is put back (unless the user
+  changed it during the wait: their choice stands), a panel this capture opened
+  is closed, a description it expanded is collapsed.
+- **Detection order, `article` mode only.** (1) Before the shape branch, a desktop
+  YouTube watch page (`www.youtube.com`, path `/watch`) tries the transcript in
+  **either** shape, and without one is the **bookmark**: a watch page's own text
+  (comments, recommendations) is never what the user means. (2) After Readability,
+  readable shape only: when neither an article nor a main section was found (see
+  [Hard pages](#hard-pages)) and the page has a main video with a usable track, the
+  track; no transcript → the rest of the hard-pages chain (main section, page text,
+  bookmark), unless the page moved during the track wait. An article with a
+  video in it keeps its article, and the full-page shape on any other page is
+  unchanged. The main video is the largest laid-out `<video>` (area > 0) with a
+  usable track (`kind` captions or subtitles, absent `kind` counting as subtitles,
+  non-empty `src`), ties to document order; its track is the first whose `srclang`
+  primary subtag matches a non-empty `<html lang>`, else the `default` one, else
+  the first, and only that one is tried.
+- **Loading a track.** A `disabled` track is switched to `hidden`; unless the
+  element is already settled, the capture waits for its `load` or `error` event,
+  up to 5 s, re-checking `readyState` once the listeners are attached (it may
+  have changed in between). Only a `LOADED` (2) track with non-null `cues` is
+  read, and only cues with a string `text` (a `VTTCue`; `TextTrackCue` has none)
+  count. An error, a timeout or no cues yields nothing; the chosen track is the
+  only one tried. On YouTube, the description's expander is clicked only when
+  the *Show transcript* button is not rendered and the expander itself is — a
+  hidden expander means the description is already open, and clicking it would
+  collapse the user's own view on restore.
+- **YouTube reads only an open panel's new segments.** YouTube keeps a closed
+  transcript panel, with the previous video's segments, in the DOM, so the panel
+  is open only when its `visibility` is `ENGAGEMENT_PANEL_VISIBILITY_EXPANDED`, and
+  after the click only segments not present before it count. The wait watches the
+  panel with a `MutationObserver` (a background tab's timers are throttled, so no
+  timer poll), and the panel's parent too, so a panel YouTube swaps for a new
+  element is followed rather than waited out; it reads once the segment count has
+  held for 300 ms. A panel that closes, or empties, mid-wait starts that settle
+  over, so a replacement batch gets its own 300 ms; the 5 s deadline stands. The selectors are YouTube's, not a contract: they live in one
+  table, `YT_SELECTORS`, with the date they were checked.
+- **A re-clip of the same video is not stale.** Our own restore closes the panel,
+  and YouTube keeps the closed panel's segment elements, so reopening it for the
+  same video may show only elements that were there before the click. The
+  isolated world's global remembers this document's last successful read — the
+  video id (`v`) and a fingerprint of the segment texts (the first three and the
+  count) — and the reader accepts the reopened panel's segments at once when the
+  address bar's `v` and the texts match. Any other video's segments are still
+  stale, as is a panel whose texts differ. The same memory guards a panel that
+  is **already open** at the capture: when the address bar's `v` is not the
+  remembered video's and the open panel's texts match the remembered
+  fingerprint, those segments are the previous video's, so they are not read —
+  an interactive capture clicks and waits for new segments as it would for a
+  closed panel (and leaves the panel open, as it found it), a non-interactive
+  one reads nothing.
+- **A watch page's head can describe the previous video.** YouTube need not
+  refresh `<link rel=canonical>` or `og:url` on an in-app navigation. When either
+  names another `v` than the address bar's, the capture drops the canonical (the
+  clip is filed under the address bar) and the video-specific page meta (author,
+  date, lead image, the bookmark's description), keeping only the site name and
+  language. Both the first page read and the re-read after a wait apply it.
+- **Interactive or not.** `__nimbusCapture(mode, shape, opts)` takes
+  `{ interactive }` (default `true`). **Only research briefs pass `false`**: a
+  brief reads up to 20 tabs the user is not looking at, so it never clicks,
+  switches a track or waits. It reads a transcript panel that is already open and
+  a track already `showing` or `hidden` and fully loaded (`readyState` 2): one
+  still loading holds only the cues parsed so far, and a partial transcript must
+  not pass for the whole. The panel's *Ask about this
+  page* is interactive (`panelBriefDeps.capture` overrides `briefDeps.capture`):
+  the user asked from the tab they are viewing.
+- **Capture is asynchronous.** `__nimbusCapture` returns a promise, which
+  `chrome.scripting.executeScript` resolves in Chrome and Firefox MV3. A video
+  page can take up to 5 s per attempt; the popup keeps its clip buttons disabled
+  from the click until the capture (and, with no preview, the send) settles.
+- **One interactive article capture per shape at a time per page.** The
+  in-flight runs live on the isolated world's global (it outlives each
+  re-injection of `capture.js`), in a `Map` keyed by shape: `readable` (an absent
+  shape counts as readable) or `full`, and `watch` on a YouTube watch page, where
+  both shapes take the same transcript path and share one run. An `article` call
+  that arrives during a run with its key gets **that run's result**: a second run
+  would find the first one's opened panel or switched track and "restore" the
+  wrong state. A call in the other shape off a watch page runs on its own, so it
+  never gets a result made in a shape it did not ask for (the panel's *Ask*,
+  readable, beside its *Save*, full page). Only an interactive `article` call
+  uses the slot. A non-interactive one (a research brief) neither joins nor sets
+  it: it only reads, so it cannot disturb a run, and joining one would make it
+  wait out that run's click. A `selection` never waits, never touches the page
+  and never coalesces; `runCapture` refuses a result whose `mode` differs from
+  the one it asked for. A run clears only its own entry when it settles; a
+  non-`Map` value left by an older build is replaced.
+- **The address after the wait.** The capture re-reads `location.href` after
+  every wait. If it moved (a YouTube SPA navigation to the next video), the
+  attempt is dropped and the result is the **new** page's bookmark, so
+  `captureTab`'s `url-changed` check refuses it for the panel's pinned page and
+  nothing is filed under the old address. The comparison ignores the fragment —
+  a `#t=` rewrite is not navigation — and the returned `url` is still exact.
+- **The clip.** `mode: "article"`, `readableFound: true`, the page's own
+  `document.title`, `source` from the page meta. The body joins segments or cues
+  with spaces, breaking a paragraph after a `.`, `?` or `!` once it reaches 600
+  characters and unconditionally at 1,200 (unpunctuated auto-captions), then goes
+  through the full-page normaliser and the 200,000-character `MAX_FULL_PAGE_CHARS`
+  cap. Cue markup (`<v Speaker>`, `<c.x>`, inline timestamps) is stripped and
+  entities decoded through a detached `DOMParser` document, never rendered.
+  Transcript text is page-controlled exactly as article text is: a hostile page
+  can fake a panel or a track, which only spoils its own clip.
+- **`transcript` never travels.** `CaptureResult.transcript` is
+  `"youtube" | "track"`; `isCaptureResult` accepts only those, `runCapture` drops
+  it from a selection, and `buildClipPayload` never copies it. It exists so the
+  preview ("This is the video's transcript.", the mode row `article
+  (transcript)`), the popup, the shortcut toast and the panel's Save line can say
+  what was saved, from one wording module,
+  [`transcript-wording.ts`](../src/shared/transcript-wording.ts).
+- **Stated bounds.** The gateway keeps the first **16,384** characters of a web
+  clip (`BODY_MAX_PROSE` upstream); the preview says so over that length.
+  Players in another site's iframe (Vimeo, Loom, a YouTube embed), mobile YouTube
+  (`m.youtube.com`, `ytm-*` markup) and choosing the language are not covered. A
+  YouTube markup change silently falls back to the bookmark until the table is
+  updated. A video with transcripts disabled, or captions only in the player,
+  gets no transcript; a cross-origin caption file served without CORS cannot be
+  read — the track is in ERROR (`readyState` 3), which re-hiding it does not
+  retry, so the capture treats it as settled and saves the bookmark at once
+  rather than waiting out the 5 s. A transcript panel the user opened and closed by hand before any clip of
+  that video in this document holds segments nothing remembers, so they stay
+  stale: the clip waits out the 5 s and saves the bookmark. The converse: a
+  panel opened by hand on one video, never clipped, and still open after an
+  in-app navigation to the next holds segments nothing can tie to their video,
+  so the first clip there may save them as the new video's transcript. Closing the popup
+  during the wait drops that clip, as closing it
+  mid-capture always has; the page-side restore still runs.
+
+### Hard pages
+
+A page clip of an internal tool — a homegrown wiki, an admin console, a dashboard,
+a runbook in an app shell — saves its text, not a bookmark. Those are the pages
+Readability handles worst, and the ones no connector reaches. Client only: the
+gateway sees an ordinary `article` clip. The pieces are
+[`main-section.ts`](../src/capture/main-section.ts),
+[`settle.ts`](../src/capture/settle.ts), `readVisibleText` / `isThin` in
+[`full-page.ts`](../src/capture/full-page.ts), the shadow-DOM reader in
+[`composed-text.ts`](../src/capture/composed-text.ts) over the prototype-safe reads in
+[`dom-read.ts`](../src/capture/dom-read.ts), and the chain in
+[`capture-in-page.ts`](../src/capture/capture-in-page.ts). Nothing here clicks,
+switches or writes anything on the page. There are no site-specific extractors:
+a page a connector covers is synced, never scraped harder, so the chain applies
+no special rule to one.
+
+- **Thin.** Under **200** characters (`THIN_CHARS`) once every run of whitespace is
+  collapsed to one space and the ends trimmed. One measure for Readability's text,
+  a main section's and the body's.
+- **Readerable.** Whether the page reads as an article at all is Readability's
+  own `isProbablyReaderable` (the cue Firefox uses to offer Reader View: enough
+  visible `p` / `pre` / `article` text in blocks of 140 characters or more), with
+  "visible" meaning rendered, as everywhere else in the chain — a paragraph a
+  stylesheet hides does not vote. It matters because on a page that is not an
+  article, `Readability.parse()` still returns text, and that text is the wrong
+  thing: measured against 0.6.0, it is the **whole body** (menus and sidebar
+  first) when nothing scores, or the **one stray paragraph** that does (a legal
+  footer, a cookie banner) — in either case usually long enough not to be thin.
+  Readability itself counts a parse under **500** characters (its default
+  `charThreshold`, `READABILITY_FAILED_BELOW` here) as a failure and returns the
+  longest failed attempt.
+- **The pick** (`pick()` in `capture-in-page.ts`), the head of the chain:
+  - a **readerable** page: Readability's article unless thin — exactly as before
+    this feature;
+  - a page that is **not**: the **main section** (below) wins outright
+    (`fallback: "main"`) and Readability's text is not used. With no main section,
+    Readability's text only when the page has no `main` / `[role="main"]` element
+    at all — one too thin or hidden to count still says Readability's text is the
+    chrome — and that text is at least 500 characters; otherwise nothing is
+    picked.
+- **The chain, readable shape** (off a YouTube watch page, whose rule is the
+  transcript's, above):
+  1. Readability on a clone and the pick. An article or a main section → it, with
+     no wait: a page with content is captured at the old speed.
+  2. Interactive, and **still rendering** — nothing picked, or a page that is not
+     readerable whose every `main` / `[role="main"]` is still thin (the chrome
+     rendered first, the content is loading) → **wait for the page to settle**,
+     then pick again. If the address moved during the wait (fragment ignored)
+     the result is the **new** page's bookmark; otherwise the page context
+     (title, canonical, page meta, which a hydrating app often fills in late) is
+     read afresh, keeping the start URL. There is one wait at most.
+  3. Nothing picked → the **caption track** (above). A transcript → the
+     transcript; the page moved during the track wait → the new page's bookmark;
+     otherwise the chain goes on.
+  4. The **main section**'s visible text (`fallback: "main"`) — reached only on a
+     readerable page whose article is thin, since on any other page the pick
+     already tried it.
+  5. The body's visible text, when it is not empty (`fallback: "page"`).
+  6. The **bookmark** (`fallback.ts`), only for a page with no text at all.
+- **What "No article found" means.** The notice (below) appears when the page
+  does not read as an article, or its article is thin — not only when Readability
+  returned nothing.
+- **The cost.** Some real articles fail the heuristic: prose in short paragraphs
+  (each under about 140 characters). Inside a `<main>` they get the main section
+  instead of Readability's cut — the same prose plus whatever else the `<main>`
+  holds (comments, breadcrumbs, a page toolbar), labelled "main section", so the
+  label stays honest. With no `main` element at all, they keep Readability's
+  article when it is 500 characters or more, and otherwise get the page text, menus included —
+  which is also what a short real article (an outage notice, a status post) on
+  such a page now gets, where it used to be saved as the article. A readerable
+  page (news, blogs, docs) behaves as before; the gate costs one
+  `isProbablyReaderable` pass, a `querySelectorAll("p, pre, article")` walk that
+  stops early — far cheaper than the parse.
+- **Full shape.** The body's visible text; when thin and interactive, the same
+  settle wait, address re-check and context refresh, then a second read. Not empty
+  → it, with no `fallback` marker (the user asked for the whole page); empty → the
+  bookmark.
+- **Non-interactive** (research briefs): never waits; steps 1, 3 (with the
+  non-interactive track rules), 4, 5, 6.
+- **Main section.** The richest rendered `main` / `[role="main"]` — rendered
+  (`checkVisibility`, else no composed ancestor `display: none` /
+  `visibility: hidden`), with a non-zero box and a visible text that is not thin;
+  the most text wins, composed order breaks a tie. None → the same rule over
+  `article` elements. None of either → no main section. Its visible text comes
+  back with it, read once. The candidates come from **one composed walk** from
+  `<html>` (`gatherLandmarks`, below), so a `<main>` inside an open shadow root
+  counts, slotted `<main>`s rank where their slots put them, and a light `<main>`
+  no slot renders is not a candidate. `pick()` gathers once and hands the list
+  to the main section, the "marks a main" test and the "main still loading" test.
+- **Visible text.** `innerText` of a rendered element (so no `<script>`, no
+  `display: none` text) through the full-page normaliser and the 200,000-character
+  `MAX_FULL_PAGE_CHARS` cap; an element that is not rendered has none, and one of
+  the extension's own hosts has none either. Below a **joint** (next) the text is
+  assembled instead.
+- **Shadow DOM.** Apps built from web components (ServiceNow's Next Experience,
+  Salesforce Lightning on native shadow DOM, Home Assistant, Lit / Stencil / Shoelace design systems)
+  render almost everything inside shadow roots, and `innerText` and
+  `querySelectorAll` do not see into a shadow root. The main-section and
+  page-text fallbacks, the full shape and the still-rendering test read the page
+  as it is **rendered**:
+  - **Open shadow roots only.** A closed root is never looked up, though a
+    content script could open one: the main page-level users of closed roots are
+    other extensions' injected UI (a password manager's inline menu, which shows
+    the user's usernames), and a closed root is its owner's explicit choice to
+    hide its internals. An open root is already readable by any script on the
+    page.
+  - **Composed walk.** A host's children are its open root's (its light children
+    render only where a slot places them); a `<slot>` in a shadow root contributes
+    its `assignedNodes()`, or its own children (the fallback content) when nothing
+    is assigned — one level at a time, never `flatten: true`, so a nested slot is
+    walked as a slot and its own `display: none` still hides what it places;
+    anything else, its child nodes. The extension's own hosts — the
+    four ids it mints, `OWN_HOST_IDS` in `src/shared/panel-host.ts`, exactly, not
+    a `nimbus-` prefix (a page's own `nimbus-app` is the page's) — are skipped,
+    light or shadow, even when a page re-parents one into the body.
+  - **Joints.** A shadow host, a slot, an own host, or an element with a joint
+    among its composed children — found in one bottom-up pass. With no joint at
+    the start element (every page without web components) the text is its
+    `innerText`, as before. Otherwise it is assembled piece by piece, on an
+    explicit stack: a container — a joint, or any `display: contents` element —
+    contributes its composed children. A slot or a `display: contents` element
+    has no box and `checkVisibility()` is `false` for it while its content
+    renders (measured 2026-12-15 in Chromium and Firefox), so only `display: none` drops it; any other container must be
+    rendered (`checkVisibility`, so a closed `<details>` or a
+    `content-visibility: hidden` subtree drops out). Any other HTML element
+    contributes its `innerText` when rendered (a `<br>`, a line break); an
+    `svg` / `math` its text content, whitespace collapsed, when rendered; a text
+    node among a container's children its data, whitespace collapsed unless the
+    container's `white-space` keeps it, and nothing when the container's
+    `visibility` is not `visible`; `script`, `style`, `template`, `noscript`
+    nothing. A piece that is not inline-level is set off by a newline before and
+    after; the whole goes through the normaliser and the cap once.
+  - **Prototype-safe reads.** On a `<form>`, a control named `id`,
+    `parentElement`, `shadowRoot`, `childNodes` or `innerText` replaces that
+    property. Every read the walk makes goes through the prototype getters in
+    `dom-read.ts` (with the `Document`'s `defaultView`, `documentElement` and
+    `body`, which named elements can replace too, and a main candidate's
+    `getBoundingClientRect`), and `isRendered`'s fallback walks composed parents
+    (across a shadow root to its host) the same way — it used to loop forever on
+    such a form.
+- **Settling.** A `MutationObserver` on `document.body` (`childList`, `subtree`,
+  `characterData`; no body → no wait). A mutation inside a shadow root is not
+  delivered to an observer on the light tree, so the **same observer** also
+  watches every open shadow root reachable by a composed walk from the body when
+  the wait starts, and every one under an element added during the wait (an
+  added own host is not walked); each root is observed once. Settled = no mutation for **500 ms**
+  (`SETTLE_QUIET_MS`); the wait gives up at **3,000 ms** (`SETTLE_MAX_MS`) and the
+  capture reads whatever is there. Records that only touch the extension's own
+  hosts (the four ids in `OWN_HOST_IDS`: panel, toast, cue, palette) are ignored — those
+  mount on `documentElement`, outside `body`, so the filter guards one a page
+  re-parents. The observer is disconnected — the body and every root with it —
+  and both timers cleared on every exit.
+  Only interactive captures wait.
+- **Title and source.** A main-section or page-text clip takes its title and
+  `source` the way an article clip does: Readability's when the parse produced
+  metadata, the page's own otherwise.
+- **`fallback` never travels.** `CaptureResult.fallback` is `"main" | "page"`;
+  `isCaptureResult` accepts only those and refuses a result carrying both
+  `fallback` and `transcript`; `runCapture` drops it from a selection and a
+  full-shape result, and `buildClipPayload` never copies it. It exists so the
+  confirm step (a notice — "No article found on this page. This is the page's
+  main section." — and the mode row `article (main section)` / `article (whole
+  page)`, plus the "Cut" row when the cap applied), the popup, the shortcut toast
+  and the panel's Save line can say which part of the page was saved, from one
+  wording module, [`fallback-wording.ts`](../src/shared/fallback-wording.ts).
+- **Coalescing.** The in-flight slot is the one above (see *One interactive
+  article capture per shape at a time per page*): only interactive article calls
+  in the same shape share a run, and a non-interactive capture never uses it.
+- **The corpus.** `test/e2e/hard-pages.e2e.ts` runs a fixed local corpus of hard
+  pages (`test/e2e/fixtures/hard-pages/`, served by the mock gateway at
+  `/hard/<slug>` from a fixed slug list) through the panel's Save in a real
+  Chromium. Each fixture is a realistic page of its kind — no paragraph planted to
+  steer Readability — and names its expected outcome (`nimbus-expect`: article,
+  main, page or bookmark), the marker its saved body must contain and, where it
+  matters, one it must not (a sidebar, a stray footer); its head comment says why
+  it gets that outcome. The late fixtures start rendering only once the panel is
+  up, behind an animated loading line, and the suite checks the content landed
+  well after the worker called the capture, so only the settle wait can have seen
+  it. Each fixture is its own test, so one failure does not stop the rest, and
+  the suite prints `capture success N/M` once every fixture has an outcome,
+  naming the ones that failed. That is the ROADMAP's "Capture success" measure —
+  in CI, never as telemetry.
+- **Stated bounds.** "Main section" depends on the page marking it (`main`,
+  `role="main"`, `article`); a page that marks nothing gets its whole visible
+  text, menus included, and the confirm step says so. Content that loads on
+  scroll, behind a click or in an iframe is not captured, nor is the content of a
+  closed shadow root. An article inside a shadow root is captured as a main
+  section or page text, never by Readability (which parses a clone, and a clone
+  carries no shadow roots); text selected inside a shadow root is not a selection
+  clip; whitespace where a shadow root meets its host's light content is
+  approximated; a shadow root attached during the settle wait to an element
+  already in the page is not watched; text nodes directly in the light DOM of an
+  element with a closed root, beside a joint, can be read though the closed root
+  does not render them (the page's own text, never the closed root's; its light
+  child elements are tested with `checkVisibility` and drop out when unslotted);
+  a `visibility: visible` descendant of a `visibility: hidden` joint that has a
+  box is dropped, where `innerText` keeps it; and a shadow host whose `:host` is
+  `display: contents` has a zero box, so it is never the main section (its
+  content is still in the page text). A page
+  that never stops changing (a clock, a ticker) costs the full 3 s, once; a thin
+  page with a caption track up to 8 s (3 s settle + 5 s track wait). A page that
+  is idle while it fetches — no DOM change for 500 ms, or content revealed by
+  toggling an attribute (`hidden`, a class, `aria-busy`) on nodes already there,
+  which the observer does not watch — may be read before its data arrives. A
+  real article in short paragraphs inside a fuller `<main>` is saved as the main
+  section (see *The cost*). Closing the popup during the wait drops that clip,
+  as for transcripts.
+
+## PDF capture
+
+Clipping a tab that shows a web PDF asks the **gateway** to download the PDF and
+save its text (`POST /v1/clips/pdf`, scope `pdf`, Nimbus#2432, gateway v12.8.0). The extension never
+fetches the PDF: its one network destination stays the loopback gateway, and no
+manifest key changed.
+
+- **Detection** ([`pdf.ts`](../src/shared/pdf.ts) `classifyPdf`,
+  [`pdf-clip.ts`](../src/background/pdf-clip.ts) `detectPdf`). A one-line injected
+  probe returns `document.contentType`; it needs no permission beyond the
+  `activeTab` grant capture already uses. Answers: `pdf`, `local-pdf`, `not-pdf`,
+  `unknown`. On `http:`/`https:` a probe of `application/pdf` is `pdf`, any other
+  answer is `not-pdf` (an HTML page at `…/report.pdf` is clipped as HTML), and a
+  probe that cannot run falls back to the URL's path (`isPdfPath`: last segment,
+  percent-decoded, ends in `.pdf`) — `pdf` on a match, else `unknown`. On `file:` the
+  same probe says `local-pdf` (or the path test does when it cannot run), refused
+  with a line and nothing sent, because the gateway downloads only from the web.
+  Restricted schemes are refused before the probe. `unknown` is Firefox's viewer
+  on a URL with no `.pdf` (arXiv's `/pdf/<id>`): it keeps today's error, and the
+  popup alone then offers **Clip as PDF**, because only the user knows the tab is
+  one. The probe's answer is page-controlled, which is harmless: a hostile page can
+  only get its own URL sent, which the gateway refuses as `not_pdf`. It is a
+  separate probe, not a field on `CaptureResult`, because a PDF must skip
+  Readability and the clip body altogether; `capture.js` knows nothing of PDFs.
+  The cost is one more `executeScript` round-trip before every clip.
+- **Where the gateway downloads from** is the gateway's rule, not the client's:
+  public `https` hosts plus the hosts the owner lists under `[clips] pdf_hosts`
+  in `nimbus.toml`. A refusal is `host_not_allowed`, whose line names that rule
+  and does not echo the `host` the body may carry (the user is on that page).
+- **The sender gate.** `clip-pdf` is routed only when `sender.isExtensionPage`
+  is true; a content script's copy gets no reply. `quickClip` takes
+  `allowPdf`: the hotkey and context-menu handlers pass `true`, the palette's
+  `quick-clip` route (a content-script sender) passes `false`, and that path never
+  probes or calls the PDF route. A web page must never be able to make the
+  gateway download a URL from the owner's network.
+- **The URL is read from the tab, never from a message.** The worker's
+  `tabInfo(tabId)` supplies it, scheme-checked, fragment removed
+  (`pdfRequestUrl`, at most 2,048 UTF-16 units; longer is `url_too_long`, a
+  bookmark). The popup's `expectedUrl` is only compared with the live tab, so a
+  tab that changed under the confirm answers `tab_changed` and sends nothing. The
+  title is cut to 300 UTF-16 units without splitting a surrogate pair, because the
+  gateway checks `title.length`.
+- **One read of the reply** ([`pdf-client.ts`](../src/background/pdf-client.ts)).
+  The body is read once, inside the 25 s timeout (Chrome stops an extension service worker whose
+  `fetch()` response takes more than 30 s, so the client gives up first; the
+  gateway keeps working, which is why the `timeout` line says the PDF may still
+  be saved), and `signal.aborted` is checked
+  after the read so a stalled body reads as `timeout`. Where several refusals share a status, the
+  `error` code tells them apart, and a 403 never goes through
+  `scopeRefusal` (nor `scopedRouteFailure`), which would read the consumed body again: `host_not_allowed`
+  is that refusal, any other 403 is `insufficient_scope` carrying the parsed gap.
+  `auth_required` (the PDF's host wants a sign-in) is its own reason and never
+  reads as `unauthorized` (the pairing), which keeps its wording. A plain 404 is
+  `unsupported`: an older gateway.
+- **One table.** `PDF_CLIP_ERRORS` is a `Record<PdfClipError, { bookmark, text }>`
+  in `pdf.ts`, so a new code is a type error until it has a row. A row with
+  `bookmark: true` is one where retrying soon would not help (sign-in, not a PDF,
+  no text, an unreadable PDF, too large, a download failure, a refused host, a proxy, no sandbox, a
+  missing scope, an old gateway, a URL too long); the line is its reason followed
+  by the bookmark's own outcome in the wording every clip uses
+  ([`clip-messages.ts`](../src/shared/clip-messages.ts)). The rows without one
+  (`busy`, `rate_limited`, `unauthorized`, `not_paired`, `unreachable`, `timeout`,
+  `tab_changed`, `server_error`) save nothing and say so.
+- **The bookmark is an ordinary clip.** `clipPdf` sends the fragment-free URL as a
+  `CaptureResult` (`mode: "article"`, `body` the URL, `readableFound: false`)
+  through the worker's existing clip path with all its side effects:
+  `markClipSuccess`, `reconcileAfterClip` and tag memory (the popup only). A later
+  PDF clip of the same URL updates that item, because both routes key it on the
+  gateway's canonical URL in `article` mode. The worker wraps the post as
+  `postClipPaced` wraps `postClip`: `markStale()` on `unauthorized` on every path,
+  the hotkey's included, and `markClipSuccess` on a 200 — both pinned to the
+  pairing the request was sent with.
+- **A PDF save drops the same page's queued bookmark.** A bookmark that failed
+  transiently sits in the offline queue, and replaying it after a later PDF save
+  of the same page would overwrite the text with the URL. So a 200 from the PDF
+  route removes every queued `article` entry whose `canonicalUrl ?? url`,
+  fragment stripped, equals the PDF's URL (`removeSameItem` in
+  [`queue.ts`](../src/shared/queue.ts)), then repaints the badge. A bookmark
+  already mid-flight in a flush is not stopped — the window is the one post.
+- **Why no queue.** The offline queue replays `/v1/clips` payloads under a backoff
+  and a rate-limit pause built for them. A PDF clip costs a download (6 a minute
+  per token, one at a time); replaying it unattended would spend the owner's
+  download budget and egress without them watching. An unreachable gateway sends
+  nothing, says so, and the user clips again.
+- **Surfaces and their bounds.** The popup's *Clip page* runs detection and
+  shows a confirm in the 1.3 preview when it is on; its *Clip selection* refuses a
+  PDF (neither viewer lets a script read a selection). The hotkeys and menu items
+  read the tab through `tabInfo` so an unfocused window's context-menu click still
+  has its URL, and pass that URL, fragment-free, to `clipPdf` as `expectedUrl`, as
+  the popup does: a tab that navigated between detection and the post answers
+  `tab_changed` instead of sending another page down the PDF path. Chrome's viewer hosts the injected toast, which cannot carry a
+  pasteable command, so `insufficient_scope` there reads "Nimbus needs the pdf permission — saved as a
+  bookmark. Clip from the toolbar button to see how to grant it." when the
+  bookmark saved, and otherwise the shared failure line. **Firefox's viewer cannot
+  host an injected script, so there the hotkey's only feedback is the toolbar
+  badge** — a bound of that viewer the popup does not share. The panel and the
+  palette cannot open in Firefox's viewer at all, and in Chrome their clip keeps
+  bookmarking.
+- **No e2e.** Every surface that reaches the PDF path is one Playwright cannot
+  drive (the popup's active tab is the popup page, a hotkey cannot be pressed), so
+  the unit tests carry the behaviour and the checklist is not yet automated.
 
 ## Showing what leaves (Phase 1.3 / C4.2)
 
@@ -386,7 +952,7 @@ FetchTarget  ──► buildFetchPreview ──┘
   precisely what this surface exists to prevent. The fetch confirm has no switch
   at all; it is an I13 write under the user's stored provider credential.
 - **Quick-clip has no preview, deliberately.** The context menu and
-  `Alt+Shift+C` are *one-gesture* paths — there is no popup DOM to render into,
+  `Alt+Shift+D` are *one-gesture* paths — there is no popup DOM to render into,
   and interposing a confirm step would defeat the gesture. They report in the
   toast afterwards, and the trust panel says so in those words rather than
   implying every clip is confirmed.
@@ -398,7 +964,7 @@ Capture pushes a page *into* the index. Recognition asks the opposite question �
 the roadmap's Phase C2 agent lanes hang off.
 
 ```
-Alt+Shift+R / popup button
+Alt+Shift+O / popup button
       │
       ▼
 panel-in-page.ts  ──{ kind:"resolve", pageUrl: location.href }──►  service worker
@@ -410,7 +976,8 @@ panel-in-page.ts  ──{ kind:"resolve", pageUrl: location.href }──►  ser
                     ┌──────────────┴───────────────┐
                     │                              │
               not recognised                  recognised
-              (no gateway call)         { product, kind, ref, resolveUrl }
+              (no resolve call;         { product, kind, ref, resolveUrl }
+               paired: roster only)
                     │                              │
                     │                    resolveItem(resolveUrl)
                     │                    GET /v1/items/resolve?url=
@@ -444,10 +1011,12 @@ Four decisions worth knowing before you change any of it:
   for the same reason.
 - **The gateway owns canonicalisation — the client does identity normalisation
   only.** `resolveUrl` is the address-bar URL with exactly one narrow change: the
-  matched path prefix swapped for the matcher's normalised form (today only Jira
-  does this, upper-casing the issue key). Query string and sub-tab path segments
-  are sent as-is; stripping them client-side is exactly the duplicate
-  canonicalisation this design removed. `GET /v1/items/resolve?url=` runs the URL
+  matched path prefix swapped for the matcher's normalised form (Jira upper-cases
+  the issue key and Monte Carlo lower-cases its alert UUID; Sentry's and Monte
+  Carlo's matches consume the item's sub-path, so their form is the item root —
+  see "Incident records" for why). The query string, and every other
+  product's sub-tab path segments, are sent as-is; stripping them client-side is
+  exactly the duplicate canonicalisation this design removed. `GET /v1/items/resolve?url=` runs the URL
   through its own `canonicalizeUrl` (drops the fragment, `utm_*`/click-ids, a
   trailing slash) and then a bounded match ladder — exact key, then the
   query-stripped key, then up to three trimmed trailing path segments — reporting
@@ -456,7 +1025,17 @@ Four decisions worth knowing before you change any of it:
   as such; `exact` and `query_stripped` are shown with equal confidence. Identity
   normalisation stays client-side because the ladder is case-sensitive — a
   lower-cased Jira key would miss rungs 1 and 2 and then get trimmed away
-  entirely on rung 3.
+  entirely on rung 3. The swap needs the address bar to start with the
+  parser-normalised base, prefix and matched path; an address not in that form
+  (a doubled slash, a host in another case) is sent raw — except where the
+  matcher consumes a sub-path, which sends the normalised item root plus the
+  query instead, so Sentry's event id never leaves the browser. Tab URLs are
+  already browser-normalised, so in practice only a doubled slash reaches this.
+  `matchOrigin` compares `url.origin`, which ignores userinfo, so
+  `https://user@<host>/…` is recognised on every product. Sent raw, it resolves
+  nowhere, since no stored key carries userinfo; but where the matcher consumes a
+  sub-path (a Sentry or Monte Carlo sub-page) the rebuilt item root drops the
+  userinfo with it, so that address resolves like any other.
 - **All four resolve outcomes are HTTP 200 — a miss is an answer, not a
   failure.** `found` (with `item` + `matchKind`), `not_indexed`, `unresolvable_url`
   and `ambiguous` (up to 5 candidates, `truncated` when the gateway held more back
@@ -520,7 +1099,7 @@ can *send* anything — that remains loopback-only (**I6**). Grants are host-sco
 (`https://corp.example/*`) even when the configured origin carries a path prefix,
 because the browser's permission warning is per-host either way.
 
-Today the panel works without any grant at all: `Alt+Shift+R` and the popup
+Today the panel works without any grant at all: `Alt+Shift+O` and the popup
 button are user gestures, which give `activeTab`. The grant buys gesture-free
 recognition, which Phase C2 is the first to need.
 
@@ -824,13 +1403,13 @@ decideAmbient (src/background/ambient.ts) — PURE, the whole decision
 The Options prerequisite this slice discovered — that `github.com`,
 `gitlab.com`, `bitbucket.org` and Jira Cloud had no row at all, and so no way
 to be granted page access, because the Grant button lives on a row — is C1.4's
-gap, not this feature's; see C1.4 in [`ROADMAP.md`](../ROADMAP.md) for what
-closed it.
+gap, not this feature's. C1.4 closed it with built-in rows in the
+**Recognised surfaces** list, which carry grant and revoke but no Remove.
 
 ## A second way into the panel (Phase C1.5)
 
-C1.3 shipped the panel behind `Alt+Shift+R`, and — as the roadmap's own
-2026-08-11 correction records — the popup's **Show related** button, which
+C1.3 shipped the panel behind `Alt+Shift+R`, and — as a 2026-08-11 correction
+to the old roadmap recorded (git history) — the popup's **Show related** button, which
 means the panel was never actually reachable by hotkey alone. What was still
 true is that `suggested_key` in the manifest is exactly that, a *suggestion*:
 when another extension already holds `Alt+Shift+R`, the browser leaves the
@@ -875,6 +1454,13 @@ manifest's `suggested_key`. This is the only surface that can say so: an
 unbound command reports nothing anywhere else — no error, no empty state,
 nothing hinting a shortcut was ever supposed to exist. `Alt+Shift+R` silently
 failing to bind in Chrome is the defect the whole slice traces back to.
+The other extension was never needed, it turned out: a manual pass on
+2026-12-02 found Chromium 159, on a clean profile with nothing else installed,
+refusing `Alt+Shift+` A B C N P R T W X Z as a `suggested_key` — so a fresh
+install bound neither the panel's `Alt+Shift+R` nor clip-page's `Alt+Shift+C`.
+They moved to `Alt+Shift+O` and `Alt+Shift+D`, and `manifest.test.ts` refuses any
+suggested key on that list. A user who rebinds by hand is unaffected; this list
+is what the browser will not *suggest*.
 `shortcutRows` (`src/options/shortcuts-view.ts`) renders an unbound shortcut
 as the words **"Not set"**, never a blank cell — a blank cell reads as a
 rendering bug, and "Not set" reads as the true state of the world.
@@ -949,7 +1535,7 @@ exactly the shape each agent's own scope expects, no more.
   (`gateway-client.ts`) folds both statuses into it before the client ever sees
   a difference. `renderLaneBody` gives `stale` a working Re-run button — as it
   does four other reasons: `not_paired`, `unreachable`, `server_error` and
-  `agent_failed`, five of the ten `AGENT_ERRORS` in all. The rule is whether a
+  `agent_failed`, five of the eleven `AGENT_ERRORS` in all. The rule is whether a
   retry *from this panel* can succeed, not whether the fix is local:
   `unreachable`/`server_error`/`stale` are transport blips, `agent_failed`
   reached the agent and may answer differently next time, and `not_paired` is
@@ -1024,11 +1610,11 @@ exactly the shape each agent's own scope expects, no more.
   renderer for the lane that answered. `findings` narrows into `LaneState.done`
   as a typed `LaneFindings` — one arm per agent — and is rendered by a per-lane
   module under `src/panel/findings/`, never by `panel-view.ts` parsing `brief`
-  itself. **All eight lanes render it as of C11.2**: `why` (C8.1), `glossary`
+  itself. **All eleven lanes render it as of N8.5**: `why` (C8.1), `glossary`
   and `decisions` (C8.2), `expert`, `impact`, `ownership` and `catchup`
-  (C8.3), then `oncall` (C11.2) — see "The typed lane answer: projection, guard, renderer" below for
+  (C8.3), `oncall` (C11.2), `huddle` (Phase 1.3), `janitor` (Phase 1.4), then `excellence` (N8.5) — see "The typed lane answer: projection, guard, renderer" below for
   how an arm is structured, and "What can be linked, and what cannot" for which
-  of the eight carry a URL, a resolvable id, or neither. The `textContent` rule
+  of the eleven carry a URL, a resolvable id, or neither. The `textContent` rule
   above is unchanged; it now applies **per field** rather than to one blob — a
   `findings` string (`why`'s `title` and `detail`, `glossary`'s `definition`,
   `decisions`' `statement` and `rationale`, and every string field the other
@@ -1052,14 +1638,14 @@ exactly the shape each agent's own scope expects, no more.
 - **Abort is deferred, not shipped.** C2.2 named it in the roadmap, but
   `agents.*` has no upstream cancellation — no `AbortController`, no job
   registry a cancel could target. A UI-only "abort" that just stopped polling
-  would claim to cancel a run that is, in fact, still going. See ROADMAP.md's
-  C2.2 entry for the correction.
+  would claim to cancel a run that is, in fact, still going. A real cancel is
+  listed in [`ROADMAP.md`](../ROADMAP.md#upstream-asks)'s upstream asks.
 
 ### Which lanes appear where
 
 `LANE_RULES` (`src/shared/types.ts`) says what each lane needs before it can be
 asked anything. It is a discriminated union, not a table of independent fields,
-because the two arms are exclusive and each carries something the other must not
+because the arms are exclusive and each carries something the others must not
 have:
 
 - `{input: "page", surfaces}` — the lane's whole input comes from the page. Since
@@ -1072,6 +1658,17 @@ have:
   `"home"` is, and "Item lanes vs. service lanes" below for the item surfaces.
 - `{input: "term"}` — the lane's input is a selection the user made, so a surface
   list would be meaningless. `glossary` is the only member.
+- `{input: "summoned"}` — the lane takes no input at all and appears only when the
+  user asks for it by name. `huddle` and `excellence` are the members; see
+  "Summoned lanes" below.
+- `{input: "resource"}` — the lane's input is a resource id the user selected and
+  explicitly asked about. `janitor` is the only member; see "Resource lanes" below.
+
+Summoned and resource lanes **fail closed** on a roster that could not be read
+(`failsClosed`, `src/shared/types.ts`): page and term lanes rendered before the
+roster existed, so not knowing leaves them as they were; these never did.
+`huddle` and `janitor` also send something to teammates' gateways; `excellence`
+is a local read.
 
 `impact` and `expert` were previously gated on "the page resolved to an item"
 alone, so a resolved Jira issue or Jenkins build offered *What breaks if it
@@ -1096,9 +1693,9 @@ params.
 
 ### Lanes that take an input (C2.5 · glossary · 4.2)
 
-Two optional fields on `agent-run`/`agent-state` carry everything a lane needs
-beyond the page, both narrowed in `messages.ts` because both arrive from a
-content script. The run and the poll must send identically: they key one cache
+Three optional fields on `agent-run`/`agent-state` carry everything a lane needs
+beyond the page (`itemId`, `term`, `resourceRef`), all narrowed in `messages.ts`
+because they arrive from a content script. The run and the poll must send identically: they key one cache
 entry, so a poll that dropped a field would look up a different subject and
 report `collapsed` forever. `src/panel/lane-input.ts` is the single source both
 read from, which is what makes that impossible rather than merely unlikely.
@@ -1111,6 +1708,17 @@ refused with `not_resolved` under a header naming the item just picked.
 the candidate set that resolve produced** — an id the gateway never offered is
 refused. The carried item is typed `ResolveCandidate`, not `ResolvedItem`, so
 nothing downstream can read a `modifiedAt` that a picked candidate does not have.
+
+**Known limitation: the URL-parametrised lanes still ask about the page.** The
+picked id is honoured by the client and is `expert`'s title source on a PR, but
+every lane whose request carries a URL sends the **page's** `resolveUrl`: `impact`
+and `why` on a PR (`{ prUrl }` / `fileOrPrUrl`), and `why`, `expert` and
+`ownership` on an `issue` or an `incident` (`{ itemUrl }`). The gateway
+re-resolves that URL, finds it ambiguous again, and answers with a miss or a gap
+under a header naming the item the user just picked. Sending
+`ResolveCandidate.url` would help only where candidates have distinct URLs —
+exactly not the ambiguous case — so the real fix is an upstream **`itemId` arm**
+on those agents. It is listed in the roadmap's upstream asks.
 
 **`term` — a selection.** `glossary` skips the recogniser gate and the resolve
 call entirely: `POST /v1/agents/glossary` takes `{ term }` and no URL, and the
@@ -1125,14 +1733,15 @@ look exactly like the feature working. The panel renders that refusal itself,
 without a round trip, because it is the side that still has the user in front of
 it; the message guard refuses the same input independently.
 
-`RunSubject` (`agent-run-store.ts`) grew a third arm for terms, with a
-**sub-budget of 6 inside the unchanged 16**: items and services are bounded by
+`RunSubject` (`agent-run-store.ts`) grew an arm for terms, with a
+**sub-budget of 6 inside the unchanged 16** — shared, since Phase 1.4, by resource
+refs, which are as unbounded as terms: items and services are bounded by
 what the user visits, a term is bounded only by what can be selected, so the
 unbounded subject must not evict the bounded ones. A PR brief is expensive to
 regenerate; a term lookup is cheap and usually asked once.
 
-**Delivery.** Two selection-context menu entries — *Define in Nimbus* and *What's
-related to this?* — carry `info.selectionText`, which is authoritative in a way
+**Delivery.** Three selection-context menu entries — *Define in Nimbus*, *What's
+related to this?* and *Is this resource still used?* — carry `info.selectionText`, which is authoritative in a way
 the page is not: the browser captures it when the menu opens, so it survives a
 page script that clears the selection, and it includes text selected inside an
 `<input>` or `<textarea>`, which `window.getSelection()` reports as empty. The
@@ -1144,6 +1753,160 @@ injects only on a miss. The element id and hook name live in
 silently, which is the worst way for this to fail. A panel also snapshots any
 live selection when it mounts, so the lane appears — collapsed — without a menu
 entry at all; that is the convenience path, and the menu is the contract.
+
+#### Resource lanes (Phase 1.4 · is this resource still used?)
+
+`janitor` answers "is anyone still using this?" about a selected resource id:
+`POST /v1/agents/janitor` with `{ resourceRef }` and nothing else. The gateway does
+not look at the cloud: it sends the id to **every paired teammate's gateway**, each
+of which checks its own index (by substring over titles and previews) and answers
+only "seen, N days ago" or "not seen". So the answer is about mentions by paired
+teammates — not the asker's own index, not the cloud — and the copy says so: never
+"idle" as a verdict, never a cleanup control. `idleDays`, `cleanupAction` and
+`allowGaps` are never sent; the gateway's strict defaults stand.
+
+- **Asked only by an explicit gesture.** The right-click entry *Is this resource still
+  used?* (on every selection; Chrome cannot hide an entry by content) or the palette
+  row of the same title (last among the lane rows, hinted "Asks your paired
+  teammates"). Both send a `selection` intent with `intent: "still-used"`; a bare
+  `{kind:"lane", lane:"janitor"}` is refused by `isPanelIntent`, as for a term lane.
+- **Validated where the user is** (`shared/resource-ref.ts`): trimmed, 4–512
+  characters, `[A-Za-z0-9_:./-]` only — the gateway's probe rule, plus our upper
+  bound (the ref keys a cached run). Refused, never truncated; the lane renders why.
+- **The panel's resource is its own state** (`ResourceState`), never the term: a
+  still-used selection REPLACES a fresh mount's term snapshot, so no Definition lane
+  appears beside it.
+- **It waits for the header.** Unlike `define`, the intent parks until the roster is
+  known; if `janitor` is then not visible (not offered, unreadable, unpaired), the
+  panel says so in one line (`PanelState.notice`) and sends nothing. Focus moves onto
+  that line: a `role="status"` inserted already holding its text is not reliably
+  announced.
+- **A new ref supersedes the old one.** Runs and polls carry `resourceSeq`; an answer
+  for a question that moved on is dropped, the old poll timer and in-flight mark are
+  cleared, and a poll is never sent without a ref.
+- **One run per ref**, `RunSubject {kind:"resource", ref}`, shared across pages and
+  counted against the term sub-budget.
+- **The answer** (`JanitorFindings`) drops each touch's peer id, the echoed ref and
+  `cleanupAction`, and keeps `query.idleDays` so the copy names the window the gateway
+  used. A touch outranks the brief's `idle` flag; a brief that asked nobody and
+  carries no gap says "No teammate could be asked."
+- **Its prose is never shown.** The gateway writes the janitor's brief for its CLI
+  ("Consider cleanup." and the owner's cleanup command). The lane is the one
+  exception to the prose fallback: without a typed answer it says where to read
+  one (`nimbus janitor`), and its gaps still render.
+- Upstream asks (ROADMAP): check the owner's own index too; count a peer that
+  answered with an error object as not clear.
+
+#### Summoned lanes (Phase 1.3 · team catch-up)
+
+`huddle` answers "what has my team been doing?": `POST /v1/agents/huddle` with
+`{}`, and the gateway fans out to the owner's paired teammates
+(`nimbus team pair`) and returns each one's recent pull requests, tickets and
+incidents. Nothing from the page is sent, so the lane belongs on no surface: it
+appears when the user picks *What has my team been doing?* in the command palette,
+which sends the ordinary `{kind:"lane", lane:"huddle"}` intent. The message guard
+(`isPanelIntent`) accepts a page or a summoned lane there; the term and resource
+lanes still only cross as a selection. Browser-triggered fan-out was confirmed with the
+gateway owner as intended for this agent.
+
+- **It fails closed on an unknown roster.** `offered === null` means "filter
+  nothing" to a page or term lane — that is what they rendered before the roster
+  existed. A summoned lane never rendered before, so not knowing is no reason to
+  offer it: `lanesFor` shows it only when the roster names it, and `offeredLanes`
+  withholds it from the list an unreadable roster yields on an item surface.
+- **The roster is read on an unrecognised page.** That is where a summoned lane
+  is most likely to be asked for, and `offeredLanes` needs a `SurfaceKind` such a
+  page does not have, so `handleResolve` returns `offeredOnAnyPage(roster)`
+  there — one `GET /v1/agents`, only when paired (it carries the token), and
+  still no resolve call. The ambient cue never triggers it: `decideAmbient` stops
+  at an unrecognised page before resolving, so only the user opening the panel or
+  palette costs the read.
+- **One run, shared across pages.** The run is cached under
+  `RunSubject {kind:"summoned"}` — no fields, the lane in the key is the whole
+  subject — so the fan-out runs once per run TTL, not once per tab. The panel's
+  summoned set is per view: `reread()` (a single-page-app navigation) and close
+  both clear it, like the term; the answer outlives both in the cache.
+- **The answer** follows the C8 pattern. `HuddleFindings` drops each
+  contribution's `peerId` in the guard — an opaque federation id is not a name —
+  so a contribution shows `who`, or "A paired teammate". Gap text is the
+  gateway's own and rendered as sent: a gap about an unreachable teammate with no
+  display name names them by peer id, with the error the gateway saw (an upstream
+  ask). Items carry no URL and none is built from a title, so there are no links.
+  Gaps render from the lane body like every lane's, identical ones once (the
+  gateway repeats a gap per namespace it queried). An empty list with no gap
+  renders "No activity from your team in the last <window>", the window being the
+  gateway's own `query.sinceMs`; with a gap it renders nothing of its own, since
+  "no activity" would be a claim about teammates nobody could ask.
+- **Bounded.** The gateway sends up to 50 items per teammate per namespace —
+  repeated once per namespace — with 280-character snippets. The guard drops the
+  repeats, keeps each group's five newest (saying "and N more") and shortens
+  snippets to 140 characters; a summoned run's findings budget is 64 KB, not 16,
+  which is safe because at most two summoned runs exist (`huddle`, `excellence`),
+  so the store's worst case grows by 96 KB (2 x 48 KB) over its 256 KB base. A team past that falls back
+  to the prose brief, like any lane over budget.
+- **Before it can answer.** Sent `{}`, the gateway asks the namespaces it has
+  already learned, and it learns one only from a federation query run with a
+  namespace at the terminal. Until then a paired owner sees "no known namespaces
+  — pass --namespace <name>": the gateway's words, aimed at the terminal. An
+  upstream ask: discover namespaces from grants over HTTP.
+- **On a recognised page whose resolve failed** (no `resolve` scope, a timeout)
+  the roster is not carried on the failure arm, so the team row is absent there —
+  fail-closed, and the user still has it on any other page.
+- **Exposure.** Like every lane, the answer renders in the panel's shadow root on
+  the page the user summoned it from. Here that is teammates' ticket and incident
+  titles, not the reader's own index.
+- **A dashboard whose connector is down** still shows a summoned lane: the
+  connector-health gate blanks the lanes whose answers come from that connector,
+  and a teammate's activity does not.
+
+##### `excellence` (N8.5 · how are my services doing?)
+
+`excellence` is the second summoned lane. The palette's *How are my services
+doing?* posts `{}` to `POST /v1/agents/excellence` and renders the gateway's
+whole-scope brief: Services, Recent change, DORA, Flags and Incidents. Unlike
+`huddle` and `janitor` it sends nothing to anyone: it is a local read of the
+owner's own gateway (no federation, no egress). The gateway first released it
+in v11.25.0 (Nimbus#2274); there is no version floor, roster presence in
+`GET /v1/agents` is the capability signal, and it fails closed on an unreadable
+roster like every summoned lane. The palette lists summoned rows in
+`AGENT_LANES` order: `excellence` sits right after `huddle`, `janitor` moved
+last, and `huddle` stays the default row.
+
+- **What it sends.** `{}` and nothing else: never `service`, `team` or
+  `windowDays`. A per-service variant was considered and declined by the owner,
+  so there is no scoping, and no page text, URL or selection reaches the agent.
+- **Bounds.** The guard (`src/shared/excellence.ts`, the fourth hand-mirrored
+  gateway type after `OncallBrief`, `PrereviewBrief` and `IncidentView`) caps services at 50,
+  owners per service at 10, change rows at 50 (the `top` rows first, then the
+  disclosure rows, then the rest, so a ranked service declared late still
+  renders), `top` at 3, DORA services at 10, metrics at 8, incidents at 50
+  (non-clean rows first), stale keys at 10, the four flag lists at 20 each and a
+  row's gaps/sources/unsynced at 10. Identifier strings (service ids, metric
+  names and units, gap codes, owner sources, provider names) are kept exactly
+  and any over 256 characters rejects the answer; free text (a lane's `reason`,
+  empty-binding lines, owner values, stale keys) is cut at 280 characters plus
+  an ellipsis. Drops from services, change rows, incidents, stale keys and the
+  four flag lists are counted in `omitted`, and their section ends with "N more
+  not shown — run `nimbus excellence` for the full brief." Three cuts are not
+  counted: `top` and DORA services/metrics, whose caps the gateway never reaches
+  (it ranks at most three services, four metrics each), and a row's own
+  gaps/sources/unsynced/owners list, which is marked `cut: true` and ends in "…"
+  instead; a
+  re-run over its own output is a no-op, so a stored answer re-read by
+  `sanitiseState` is byte-identical.
+- **Size.** Measured, not estimated: a typical large scope (30 services, two
+  owners each, 30 change and incident rows) projects to about 12 KB, well inside
+  the 64 KB summoned findings budget. A fully max-bounded answer (every list at
+  its cap, every free text at 280) is about 680 KB, so an extreme catalog falls
+  back to the prose brief, as any over-budget lane does.
+- **Exposure.** The answer (service ids, owner names, stale flag keys) renders in
+  the panel's shadow root on whatever page the user summoned it from. Nothing is
+  sent to that page or off the machine.
+- **Shared failure.** Each section is a gateway `Lane`, ok or a reason. When the
+  same reason fails every section (nothing declared), the view
+  prints it once rather than four times, and catalog-only services are still
+  listed. An incident source that is unsynced, capped or of unknown status never
+  reads as "0 open".
 
 #### Capture as the last resort (Phase C3.2)
 
@@ -1203,7 +1966,8 @@ SDK seam" below) exists to absorb.
 **The durability that header promises holds only on a recognised page.** A
 resolve request is only ever sent for a page the pure recogniser accepts —
 `handleResolve` (`src/background/handlers.ts`) short-circuits to
-`not-indexed` on an unrecognised URL, before any gateway call, and that gate is
+`not-indexed` on an unrecognised URL, before any resolve call (the one request it
+may make there, paired, is the agent roster — which carries no URL), and that gate is
 deliberate: it is the C1.4 page-access privacy boundary, and loosening it to
 ask the gateway about arbitrary un-configured URLs was considered and
 rejected. So a wiki page captured today can never come back as a resolved
@@ -1229,7 +1993,7 @@ prefix; CircleCI `/pipelines` and `/home`; a Linear workspace's `/inbox` and
 `*.atlassian.net`; PagerDuty's `/incidents`, and nothing else).
 
 **A service lane makes no resolve call.** `Recognition.product` already IS the
-gateway's connector id — the nine `Product` values are exactly upstream's
+gateway's connector id — the ten `Product` values are exactly upstream's
 per-connector `SERVICE_ID` constants — so `resolveForAgent` (`handlers.ts`)
 branches on `recognition.kind === "home"` before ever calling `resolveItem`,
 and returns a `service`-scoped result straight from the recogniser. There is no
@@ -1283,7 +2047,7 @@ a compile error rather than a hand-written list that silently under-covers it.
 the `*.atlassian.net` host Jira takes the rest of — and the split is decided by
 `matchOrigin`'s longest-matching-prefix rule, the same rule that already
 settles two self-hosted products on one origin; registry key order plays no
-part. It can also carry two host-level guards, both checked in `suffixEntry`
+part. It can also carry host-level guards, all checked in `suffixEntry`
 before any matcher runs. `excludedLabels` names leftmost host labels that are
 the vendor's own subdomains, not tenants: `status.pagerduty.com/incidents`
 matches PagerDuty's suffix and a recognised dashboard path at once, so
@@ -1294,7 +2058,17 @@ documents a five-character minimum for account subdomains, so its rule declares
 anyone having had to list it. Both are per rule, not shared, because
 `www.atlassian.net` is a real Jira Cloud tenant and Atlassian publishes no
 length rule — either guard applied there would break a genuine customer's site.
-Nothing downstream backstops them: a vendor host that gets past both is handed
+Sentry's `*.sentry.io` rule is the third shape: its `excludedLabels` mirror the
+vendor's own published list (`RESERVED_ORGANIZATION_SLUGS` in Sentry's
+`src/sentry/constants.py`, plus `status`), and it declares no length floor —
+Sentry documents none, and its reserved list itself carries one-letter `a`.
+It adds a third guard, `singleLabelTenant`: Sentry's org host is a template
+with one `{slug}` placeholder, so a tenant is exactly one label before the
+suffix, and a deeper host (`o<n>.ingest.us.sentry.io`, or anything nested under
+a vendor host) is refused — otherwise `excludedLabels`, which reads only the
+leftmost label, could be walked around. PagerDuty cannot declare it: its EU
+tenants are `acmeco.eu.pagerduty.com`.
+Nothing downstream backstops them: a vendor host that gets past them is handed
 to the matcher as a tenant, so an item-id pattern is not a second line of
 defence (a vendor's own ids look like the product's own — PagerDuty's status
 page mints `PV31RQ5`), and only the matcher's narrowness stands between that
@@ -1499,15 +2273,19 @@ nothing"); a global "some lane is existence-required" test would break that.
 `offeredLanes` itself never applies `LANE_RULES`, so on `issue` an unavailable
 roster still lists `oncall`; `lanesFor` drops it there.
 
-**The brief type is local, the one exception to the SDK seam.** Every other
-lane takes its answer type from `@nimbus-dev/sdk`; the SDK has no `OncallBrief`.
+**The brief type is local, the one lane that is an exception to the SDK seam.**
+Every other lane takes its answer type from `@nimbus-dev/sdk`; the SDK has no
+`OncallBrief`. (The Pre-review section's `PrereviewBrief` is the other
+hand-mirrored type, and the Incident record's `IncidentView` the third; neither is
+a lane — see [Pre-review (N8.1)](#pre-review-n81) and
+[Incident records](#incident-records-n82-n87-n88).)
 `OncallFindings` (`src/shared/findings.ts`) is therefore a *projection* of only
 what the renderer reads, validated by a guard in `findings-guards.ts` that
 checks closed unions (`status`, `reason`, `source`) against literal arrays and
 is idempotent over its own projection, since state sanitising re-runs it on the
 stored one. The cost is a copy that can drift; the mitigation is the usual one —
 any mismatch falls back to the prose `brief`. Moving `OncallBrief` into the SDK
-is a recorded follow-up (`ROADMAP.md` § C11.2). `itemIdsOf` returns `[]` for it:
+is a recorded follow-up (`ROADMAP.md` § Not tied to a gateway phase). `itemIdsOf` returns `[]` for it:
 its findings carry their own URLs, never item ids to resolve.
 
 **The renderer is focused on purpose** (`src/panel/findings/oncall-view.ts`). It
@@ -1529,7 +2307,11 @@ with `(+N more)` computed from the gateway's *pre-cap* `counts`, so a capped
 list never hides its total. `counts.priorIncidents` saturates — the gateway
 fetches one past its list cap of ten — so a count above the wire list's length
 renders "at least N" and "(+M or more)"; `counts.messages` is exact. Every URL goes through `findingLink`; durations reuse
-`formatAge` and `formatDuration`. Gaps and provenance belong to the panel shell,
+`formatAge` and `formatDuration`. The sync line ("PagerDuty synced N ago") is aged against the render clock from
+`lastSyncMs`, not read from the wire's `ageMs`, which is frozen at generation and
+would lie under a cache replay; it names PagerDuty only, because `syncFreshness`
+is PagerDuty's sync row (JSM shift staleness is `onCallNow.sources[].stale`).
+Gaps and provenance belong to the panel shell,
 as for every lane. It is read-only — no acknowledge or resolve.
 
 ### The file surface (Phase C7)
@@ -1728,7 +2510,7 @@ each is deliberately narrower than the one before it:
    exactly as wide as the lane needs, no wider.
 3. **Renderer** (`src/panel/findings/<lane>-view.ts`) — a pure module taking a
    typed `<Lane>Findings`, a `Document` and `nowMs`, returning a fragment.
-   `renderFindings` (`panel-view.ts`) is the one place all eight meet: a
+   `renderFindings` (`panel-view.ts`) is the one place all eleven meet: a
    `switch` on `findings.kind` with a `return` in every arm and **no
    `default`** — exhaustiveness is enforced by the declared return type, so
    adding an arm to `LaneFindings` without a case here is a compile error, not
@@ -1823,13 +2605,16 @@ this reason.
 
 ### What can be linked, and what cannot (§4.6)
 
-Exhaustive inventory of every URL and every id across the eight lanes'
-findings, current as of 2026-09-08-a-title-you-can-follow:
+Exhaustive inventory of every URL and every id across the eleven lanes'
+findings, current as of N8.5:
 
 | carries a URL | carries a resolvable item id, resolved | carries neither |
 | --- | --- | --- |
 | `why.findings[].url`, `why.changeSubject.url`, `why.itemSubject.url` | `catchup.sections[].items[].itemId` | `impact` |
 | `decisions.entries[].evidence[].url` | `expert.ranked[].evidence[].itemId` | `ownership` |
+| | | `huddle` (a teammate's federated items: no id, no URL) |
+| | | `excellence` (service ids and counts: no id, no URL) |
+| | | `janitor` (a recency verdict about a selected resource id) |
 | `glossary.entries[].topSources[].url` | | |
 | `oncall.deployment.url`, `.change.url`, `.ciRun.url`, `.messages[].url`, `.priorIncidents[].url` | | |
 
@@ -1852,7 +2637,7 @@ a sibling of `findings` on the stored `done` state (same byte budget, see the
 straight into `findingLink` — a map miss (unresolved id, or no map at all on
 an older/un-scoped gateway) needs no branch of its own, because `findingLink`
 already renders plain text when its URL argument is absent or unsafe. The
-other six renderers keep their original signatures; only the two lanes that
+other seven renderers keep their original signatures; only the two lanes that
 gained a map take one.
 
 **Resolved once, cached with the run — and no version floor.** Resolution
@@ -1983,14 +2768,25 @@ verdict: `page`, `default_branch` or `none`. The third is the literal `HEAD`, wh
 matches no branch, so the view drops the count, refuses to say "clear" and repaints
 an `ok` as `warn`. `default_branch` keeps its count and names the branch it checked.
 
-Today almost every PR page lands on `none`. Forge PR items carry no
-`metadata.branch` (only `ci_run` items do), the panel's bind form never sets
-`defaultBranch`, and since gateway v10.0.0 (Nimbus#1702) `GET /v1/items/{id}` needs a
-`data`-scoped token this client does not send, which costs build pages their branch
-too. Sending the token was rejected: `data` also opens every item's full body,
-`/v1/people` and `/v1/audit`, to learn one string, and it would still not fix a PR
-page. The fix belongs upstream — forge sync storing the source branch, and
-`/v1/items/resolve` returning it under the `resolve` scope the panel already holds.
+The page's branch comes from the resolve answer the panel already has: since
+gateway v10.13.0 (Nimbus#1836) `GET /v1/items/resolve` returns `item.branch`
+under the `resolve` scope, precisely so a client need not hold `data` to learn
+one string. `parseItem` (`gateway-client.ts`) and `isResolvedItem`
+(`messages.ts`) keep it only when it is a non-empty string within
+`MAX_BRANCH_LEN` — otherwise it is omitted, never a reason to reject the item.
+The panel's `DeployCtx` carries it as `targetRef` (part of the section's key, so
+a resolve that lands after the first mount re-asks with the page branch), and
+`deploy-preflight` sends it; an over-long one falls back to the binding's
+default branch rather than reaching `fetchPreflight` as `malformed`. No new
+request and no new scope. A gateway older than v10.13.0, or an item the index
+holds no branch for, sends no `targetRef`, and the verdict falls back to the
+binding's `defaultBranch` (`default_branch`) or `HEAD` (`none`).
+
+Before this, the branch came from a tokenless `GET /v1/items/{id}` that left the
+public table in gateway v10.0.0 (Nimbus#1702) for the `data` scope; the client
+never sent `data`, so from v10.0.0 on almost every page landed on `none`. That
+read and its `GATEWAY_PATHS` entry are gone. Holding `data` was rejected then and
+still is: it opens every item's full body, `/v1/people` and `/v1/audit`.
 
 Validation needs no new route either: the client cannot list services, and it
 does not have to. An unknown service id does not error — `unconfiguredEnvelope`
@@ -2466,6 +3262,240 @@ complexity ceiling. A service id in `?service=` is honoured even when no
 binding names it: a binding is a convenience for the picker, not a permission,
 and the gateway answers an unknown service with `unknown_service`.
 
+## Pre-review (N8.1)
+
+On a recognised `pr` page the panel shows a **Pre-review** section: files that
+usually change together with this PR's files (each with its example PRs linked),
+the owner's own past review notes on the repository and the terms those reviews
+keep raising, how big this PR is in **lines** against comparable merged PRs, and
+the brief's gaps. It reads `POST /v1/prereview { url }` (Nimbus#2260, gateway
+v11.25.0), loads on its own when the panel mounts, like deploy readiness, and
+renders the **typed** `brief`, never the gateway's `markdown` field — a markdown
+→ HTML path in a page DOM is an XSS surface this client has never had, and it
+would lose the links. Nothing is posted to the pull request. Where it lives:
+`src/background/prereview-client.ts` / `prereview-handlers.ts` /
+`prereview-pref.ts`, `src/shared/prereview.ts`, and `src/panel/prereview/`
+(controller, pure view, CSS) mounted into the panel's `prereviewHost` (see
+"The panel body is five permanent hosts" in [The command palette (3.1)](#the-command-palette-31)).
+
+**A section, not a lane — for the same reasons deploy readiness is one.**
+Pre-review is not an `agents.*` method, is not in the `GET /v1/agents` roster,
+and answers synchronously with no run id. Making it a lane would need a roster
+exemption and a fabricated run, exactly the cost
+[Deploy readiness is a section, not a lane](#deploy-readiness-is-a-section-not-a-lane)
+already declined.
+
+**Its own scope, not `agents`.** The gateway puts the route under a `prereview`
+scope because the brief quotes the owner's own past review text — more personal
+than an agent's answer about a page. It is a read over POST like
+`/v1/clips/related`, not an I13 write. `prereview` is not in the gateway's
+`LEGACY_SCOPES`, so no browser holds it until the owner runs
+`nimbus clip scopes <label> --set …,prereview`. The client never asks for it at
+pairing time; it only explains the gap: a 403 goes through the shared
+`scopeRefusal` + `withLabel` steps, and the section shows one quiet line,
+"Pre-review needs a separate grant.", with the pasteable command behind a
+disclosure. That hint is rendered by `src/panel/scope-hint.ts`, which the
+Incident record section shares with its own lead line and dismiss message.
+
+**A 404 is two different answers, told apart by the body.** A current gateway
+answers a miss as JSON `{ error: "unresolved", reason, detail }` — `404
+not_indexed`, `409 ambiguous`, `422 not_a_pr`, `400 unresolvable_url` — and the
+section turns each into plain words (`not_indexed` names
+`nimbus connector sync <service>`). A gateway older than v11.25.0 answers the
+route with a plain 404 and no such body: `unsupported`, and the section renders
+**nothing** — no heading, no error. There is no version floor; the route's
+presence is the capability signal, as for `resolve-file` and `resolve-ids`. An
+`unresolved` body whose `reason` is outside the four is `malformed`, never a
+widened `string`. The client's route-specific arms (`unresolved`, 429) run before
+the shared `scopedRouteFailure`, which is called last, and a body that stalls
+past `PREREVIEW_TIMEOUT_MS` (10 s, like deploy readiness) is detected by
+`signal.aborted` after `readJson` and reads `timeout`, not `malformed`.
+
+**The worker re-recognises the page.** The panel's `prereview` message carries
+only `pageUrl`. `handlePrereview` re-runs `recognise(pageUrl, origins)` and only
+a `pr` recognition reaches the gateway — and what it sends is that recognition's
+`resolveUrl`, never the content script's raw URL; anything else answers
+`not_a_pr_page` with no request, and the section stays silent. This is the same
+gate `handleResolve`, `handleFetch` and the agent lanes apply.
+
+**The brief type is mirrored by hand.** `PrereviewBrief` is gateway-local
+upstream (`packages/gateway/src/agents/_lib/prreview-types.ts`); the SDK carries
+nothing for it. `src/shared/prereview.ts` copies it field for field and
+`parsePrereviewBrief` validates every field the view reads, rebuilds the object
+instead of passing the input through, and requires `kind: "pr_prereview"` and
+`agentVersion: 1` — an unknown version is `malformed`, not best effort. `GapNote`
+still comes type-only through `findings.ts`, validated with `gapNotesFrom`, so
+the SDK keeps one import site. It is the second hand-mirrored type after
+`oncall`'s (N8.2's `IncidentView` is the third); moving them into the SDK is a
+`ROADMAP.md` ecosystem item.
+
+**Untrusted text, linked only through the link rule.** Review-note bodies are
+set with `textContent`, whitespace-collapsed and capped at `PREREVIEW_NOTE_MAX`
+(280 characters, ending in `…`). PR URLs go through `findingLink`
+([What can be linked, and what cannot](#what-can-be-linked-and-what-cannot-46)):
+`null` or a non-http(s) URL is plain text. A thin answer says it is thin: a PR
+whose files are not indexed, or whose file list was truncated, never reads as
+"no co-changes".
+
+**Dismissal suppresses the rendering, never the request.** "Don't show this
+again" on the scope line sends `prereview-dismiss`; the worker owns the flag
+(`prereview-pref.ts`, default and fail-safe *not* dismissed, so an unreadable
+value shows the hint) and the `insufficient_scope` reply carries `dismissed`, so
+the panel never touches storage. The request is still sent on every mount, so a
+scope granted later shows the brief with no extra step. Only the scope refusal
+is suppressible — a granted pre-review that then misses, times out or comes back
+malformed still says so. Options' trust stage has
+`#prereview-hint-toggle` ("Explain when pre-review needs a separate grant") to
+bring the hint back.
+## Incident records (N8.2, N8.7, N8.8)
+
+On a recognised PagerDuty `incident` page, a Sentry issue page (N8.7) and a
+Monte Carlo alert page (N8.8), the panel shows an **Incident record**
+section: the gateway's assembled record for that alert — its status, severity
+and open time, the service it is bound to (or why it is unbound), the last
+deployment before it opened with the PR and CI run behind it, incidents open at
+the same time, earlier incidents on the same service, the record's gaps, and any
+source too stale to trust. It reads `GET /v1/incidents?url=<resolveUrl>`
+(Nimbus#2260, gateway v11.25.0) and loads on its own when the panel mounts, like
+pre-review. Where it lives: `src/background/incident-client.ts` /
+`incident-handlers.ts` / `incidents-hint-pref.ts`, `src/shared/incident.ts`, and
+`src/panel/incident/` (controller, pure view, CSS) mounted into the panel's
+`incidentHost`. The gateway assembles records for five trigger types (PagerDuty
+incidents, Sentry issues, JSM alerts, Monte Carlo and Bigeye tests); this client
+recognises three of them. JSM and Bigeye are `ROADMAP.md` items, and they wait
+on the gateway: those connectors store no item URL, because neither vendor
+documents a page URL for one, so no page can resolve to one.
+
+**Which pages carry a record is a registry fact.** `ProductRule.incidentRecordKind`
+names the one surface kind on which a product's pages are triggers — PagerDuty
+declares `incident`, Sentry and Monte Carlo `issue` — and `hasIncidentRecord`
+(`src/shared/recognise/index.ts`) is the one gate, read by the worker
+(`handleIncident`, before any request) and by the panel (before mounting the
+section). A Sentry issue is recognised as an `issue`, not an `incident`: its
+header reads "Sentry issue · 4711", and its lanes are an issue's — `why`,
+`expert`, `ownership` — never `oncall`, whose HTTP arm needs a PagerDuty
+incident id and would refuse on every Sentry page.
+
+**How a Sentry page reaches its record.** The route resolves the page through
+the resolver ladder of `/v1/items/resolve` (exact key, query stripped, up to
+three trailing segments trimmed), and a Sentry issue's key is its API
+`permalink`, which Sentry's own code mints as `https://<org>.sentry.io/issues/<id>/`
+on sentry.io (customer domains) and `<url-prefix>/organizations/<org>/issues/<id>/`
+on a self-hosted install. The recogniser (`src/shared/recognise/sentry.ts`)
+accepts both shapes, needs a numeric id (which is what refuses the issue
+stream's named views, saved searches and short ids), and sends the issue root:
+its match consumes the sub-path (`events/<eventId>/<tab>/`, legacy drawer paths
+up to four segments deep — one past the ladder's bound), so only the query
+string is left for the ladder to strip. Both shapes are accepted on either kind
+of host, since the matcher sees segments, not the host; on `<org>.sentry.io` the
+`/organizations/<org>/…` form is a miss only until Sentry's front end rewrites it
+to `/issues/…`. Feedback issues (permalink `/issues/feedback/?feedbackSlug=…`,
+not told apart from the feedback list by path) and `/share/issue/…` links are
+not recognised: neither is an issue's `/issues/<id>/` permalink, so neither could
+resolve. The apex `sentry.io` is not recognised —
+it redirects every org-scoped page to the org's subdomain. The `*.sentry.io`
+suffix excludes Sentry's `RESERVED_ORGANIZATION_SLUGS` (mirrored from
+`src/sentry/constants.py`) plus `status`, admits a one-label tenant only, and
+declares no minimum label length, because Sentry documents none. A self-hosted Sentry is added in Options and
+granted page access there, like any self-hosted product; no manifest change.
+
+**How a Monte Carlo page reaches its record.** Since gateway v12.9.0
+(Nimbus#2436) the Monte Carlo connector stores each alert as
+`https://getmontecarlo.com/alerts/<uuid>` — lower-case, no query — the page
+Monte Carlo's own webhook payloads link (`?utm_source=webhook`) and its data
+exports name `ALERT_URL`. The recogniser (`src/shared/recognise/montecarlo.ts`)
+is an exact-origin rule on `https://getmontecarlo.com`, the only UI host Monte
+Carlo documents, so every subdomain and lookalike is refused by `matchOrigin`
+with no extra guard; it is SaaS only, so not in the self-hosted picker. It needs
+the same UUID pattern the gateway's mapper does, lower-cases it (the ladder is
+case-sensitive and the gateway stores lower case — Jira's rule in reverse), and
+consumes any sub-path, so the gateway is asked about the alert root plus the
+original query. The kind is `issue`, for Sentry's reason — the `oncall` lane
+needs a PagerDuty incident — but the header reads "Monte Carlo alert · <uuid>",
+because that is what Monte Carlo calls it (`labelFor`'s one-product noun
+override, as "GitLab MR"). It is not a new `alert` kind: that would add a
+`SURFACE_KINDS` member every `Record<SurfaceKind, …>` and lane map must spell,
+for a lane set identical to `issue`'s — the kinds name what the client does with
+a page, not the vendor's noun. Only `path` and `ref` are lower-cased;
+`matchedPath` keeps the address bar's case, or `recognise()`'s prefix test would
+fail on every upper-case UUID. On v12.8.0 the route exists but no Monte Carlo item
+has a page, so every Monte Carlo page reads `not_indexed` — a sync cannot help
+there, and after the upgrade the next sync gives a row stored earlier its key;
+the client cannot
+tell that gateway from a current one on this route and does not try, so the
+floor is stated in the README and the store listing instead. An older gateway
+is silent, as on any other incident page.
+
+**A section, not a lane** — for the reasons pre-review is one: not an `agents.*`
+method, not in the roster, answered synchronously with no run id. It renders the
+**typed** record, never the gateway's `markdown`, and it does not render the
+record's on-call lane (the `oncall` lane already serves that page), its chat,
+data and history lanes, or the binding's `via`. Read-only: nothing on the page
+acknowledges, resolves or remediates.
+
+**Its own `incidents` scope, and why not `data`.** The route shipped under
+`data`, which also opens every item's full body, `/v1/people` and `/v1/audit`;
+the 2026-11-30 decision to decline `data` stands. The owner chose (2026-12-13) a
+narrow `incidents` scope instead, added in Nimbus#2426 (gateway v12.8.0): it adds `incidents` to `API_SCOPES` (not to
+`LEGACY_SCOPES`) and moves the route to it. Like `prereview`, no browser holds it
+until the owner runs `nimbus clip scopes <label> --set …,incidents`; the client
+never asks at pairing time, only explains a gap.
+
+**A 403 that names `data` is not a gap to explain.** A gateway between v11.25.0
+and v12.8.0, the release of the `incidents` scope, still guards the route with `data`. The
+client reads that 403's gap after its route-specific arms, and when `required` is
+`data` the answer is `unsupported` — the section stays silent, exactly as on a
+gateway with no route at all — so the browser never prompts anyone to grant
+`data`. Any other 403 goes through the shared `scopeRefusal` + `withLabel` steps
+and becomes the scope hint.
+
+**The other answers.** 200 → the record; `409 ambiguous` → "matches more than one
+item" (no candidate picker); a `404 { error: "not_found", reason }` is a miss
+told in words per reason (`not_indexed` names the sync command and, as on
+pre-review, re-asks once when a later header names the item; `not_a_trigger`,
+`not_assembled` — neutral, records are built only for qualifying severities —
+and `unresolvable_url`); a reason outside those four is `malformed`. A 404 that
+is `data_disabled` or carries no recognisable body is `unsupported`: silent, no
+version floor, presence is the capability signal. 400 / 405 / 500 are
+`server_error`, 429 `rate_limited`, and a body that stalls past
+`INCIDENT_TIMEOUT_MS` (10 s) reads `timeout`, checked by `signal.aborted` after
+every body read.
+
+**The worker re-recognises the page.** The panel's `incident` message carries
+only `pageUrl`; `handleIncident` re-runs `recognise` and only a recognition
+`hasIncidentRecord` admits (a PagerDuty `incident`, a Sentry or Monte Carlo `issue`) reaches
+the gateway, sending its `resolveUrl`. Anything else answers
+`not_an_incident_page` with no request. The kinds route through their own
+`routeIncident` slice, beside `routePrereview`.
+
+**The third hand-mirrored type, behind two parsers.** `IncidentRecordV1` is
+gateway-local upstream (`packages/gateway/src/incident/incident-record-types.ts`).
+`src/shared/incident.ts` mirrors **only the parts rendered** as `IncidentView`,
+under the gateway's own field names; the rest is ignored when present, never
+checked. `parseIncidentResponseBody` reads the HTTP envelope and requires
+`record.schema === 1` (anything else is "couldn't read this record", never a
+half-rendered one); `parseIncidentView` guards the message boundary
+(`isIncidentResponse`) just as strictly. Both run the same field validators and
+rebuild the view rather than return their input. Closed unions are enforced
+only where they change rendered text (trigger status, time basis,
+`unboundReason`, each lane's `skipped` reason); `GapNote` still comes type-only
+through `findings.ts`. Moving it into the SDK is the same `ROADMAP.md` ecosystem
+item as `OncallBrief` and `PrereviewBrief`.
+
+**Honest about what it did not see.** A lane the gateway skipped says why
+(`unbound` → needs a bound service; `no_open_time` → the open time is unknown),
+never "nothing found". An open time first seen by sync says so, an unknown one
+says so, and freshness lists only sources not connected, never synced, or last
+synced over 24 hours ago (`INCIDENT_STALE_MS`). Record text is set with
+`textContent`; a URL becomes a link only through `findingLink`.
+
+**Dismissal suppresses the rendering, never the request** — pre-review's rule,
+with its own flag: "Don't show this again" sends `incidents-hint-dismiss`, the
+worker owns `incidents-hint-dismissed` (`incidents-hint-pref.ts`, unreadable →
+shown), and the `insufficient_scope` reply carries `dismissed`. Options' trust
+stage has `#incidents-hint-toggle` ("Explain when the incident record needs a
+separate grant") to bring it back, separate from `#prereview-hint-toggle`.
+
 ## Research briefs
 
 One question across several tabs you have open, answered by the gateway reading
@@ -2479,6 +3509,25 @@ it. The popup was ruled out on a harder mechanic: it is destroyed on blur, and a
 run outlives it. So `brief.html` is a normal extension page, reached from a popup
 button and an Options link — both click-driven, deliberately not a `commands`
 entry (see C1.5 on why a hotkey-only capability can vanish silently).
+
+**"Ask about this page" (Phase 1.1) is a third way in, from the palette.** (The
+panel answers the same question in place — see "Asking about one page from the
+panel (1.1)" below.) The
+row sends `AskPageRequest` — no payload; the worker takes the tab from
+`sender.tabId` — and the worker opens `brief.html?tab=<id>`. It needs no page
+access: the palette opens only from its keyboard command, which grants
+`activeTab` for that tab, and `listCandidateTabs` names (and `captureTab` can
+read) any tab whose URL the extension can see, so the page is already a
+pickable source on the brief page. The grant lasts until the tab navigates or
+closes; a discarded background tab and a single-page app that changes its own
+URL end it too, and both surface as an ordinary failed capture. `brief.ts`
+reads `?tab=` once (`parseAskTab`: a canonical positive integer or nothing),
+and inside the first `loadTabs()`, before its paint, selects the **row that
+covers** that tab — whole-page, since the user asked about the page — rather
+than `tab:<id>`: the composer shows one row per URL and a page with passages
+renders as a passages row, so a hard-coded id would be swept by `paint()`. It
+opens and focuses the question box, and never re-applies on a later reload. A
+tab that can no longer be read gets a status notice, not an error.
 
 **The staged protocol.** Five routes, in order: `POST /v1/briefs` (create) →
 `POST /v1/briefs/{id}/sources` once per tab (feed) → `POST /v1/briefs/{id}/run` →
@@ -2641,6 +3690,69 @@ chose — `POST /v1/briefs` 400s on an empty `sources` array regardless of
 `useIndex`, so a brief cannot be built from the index alone, and the composer
 still requires at least one picked tab or passage.
 
+### Asking about one page from the panel (1.1)
+
+The panel's *Ask about this page* section runs the same engine
+(`handleBriefStart`) with a one-tab pick, through `brief-panel-start`. The worker
+takes the tab from `sender.tabId`, never the payload, and refuses unless that
+tab is still on the panel's pinned URL (`url-changed`); the pick carries that URL
+too, so `resolvePick` drops the tab if it moves while the run starts.
+`brief-panel-latest` reads back the newest running-or-done panel run for the
+page, and is bound to the sender tab's current URL the same way — a content
+script reads back only its own page's answer. Its capture is **interactive**,
+unlike a brief's (the palette's row included, which opens the brief page): the
+user asked from the tab they are viewing, so a video's transcript may be opened
+for the answer and closed again (see "Video transcripts").
+
+**Panel runs are never broadcast.** `panelBriefDeps` stamps every write
+`surface: "panel"`, and its `onState` only starts the poll loop. The tick reads
+the stored run first: a panel run is polled under `panelBriefDeps` and its end is
+not broadcast; a run that is gone is dropped with no poll and no broadcast; and
+an `idle` answer is never broadcast at all. A `brief-state` broadcast lands on an
+open brief page and replaces what it shows, so a panel run reaching it would
+overwrite the user's brief with an answer about another page. The panel polls
+the stored run itself (`brief-state { id }`, once a second, a local read).
+
+**A request is not a broadcast.** A content script's `runtime.sendMessage`
+reaches every extension page, not only the worker, so the panel's poll request
+`{ kind: "brief-state", id }` arrives at an open brief page too. The page acts
+only on a message carrying a `state` object; before 1.1 it acted on the kind
+alone, and the panel's request blanked it.
+
+`truncated` is stored with the `running` phase, so a poll the worker resumes
+after the starting call has returned still reports "shortened to fit".
+`skipped` is not: it is per-attempt and only the start's reply carries it.
+
+The question and the index choice live in the section's closure and change only
+on trusted events; index search starts off every time and is never stored. Both
+surfaces share `renderBriefReport` (the panel passes `save: false`) and
+`briefFailureText`, so failure copy is the same words in both places.
+
+Four decisions are not visible from the code. **The box is about the panel's
+page, never context-free** (ROADMAP's non-goal): it leads with two questions that
+page's kind earns (`pageQuestions`), and it always sends, and the preview always
+names, that one page. It is a collapsed `<details>` shown on every header arm
+(pairedness and the `briefs` scope cannot be known before asking) and never
+auto-runs; on mount it only asks `brief-panel-latest` once. **Gestures are real
+or nothing happens**: the question and the index checkbox live in the section's
+closure, not the DOM, and an untrusted `change` is reverted, so a page script
+setting `.checked` or calling `.click()` cannot turn index search on and send the
+page's text to the index. Index search is off every time and unstored because a
+stored egress choice flipped from inside a page's panel is the wrong default (the
+panel cannot read extension storage, and it deliberately does not follow the
+brief page's stored choice). **A run is reattached only while it is under way or
+`done`** (`feeding` shows as running, like `running`): a `failed` one shows the
+composer instead, so a stale failure never greets a fresh visit. The section also stops `keydown`/`keyup`/`keypress` at its
+shadow root, as the palette does, so typing a question fires none of the host
+page's single-key shortcuts.
+
+Rejected: embedding `brief.html` in an iframe (it must be web-accessible, which
+lets any site probe for the extension — the reason `open-dora` exists), and a
+single-page "ask" route (none exists upstream; `nimbus ask` over HTTP is an
+upstream ask, and faking one client-side would redesign the contract). The stated
+bound is an ungranted site whose `activeTab` has lapsed (Firefox revokes it on
+navigation): it cannot be asked about, and the failure copy says how to fix that.
+
 ### What the client cannot promise
 
 It cannot say synthesis stays on your machine. `createBriefLlm` resolves
@@ -2675,11 +3787,21 @@ writer, and a test pins its key set. Every row rendered comes from the gateway o
 that read. A local copy is the one thing the design forbids, because it could
 quietly disagree with the gateway's own `nimbus prove`.
 
-**Attribution is exact label match, never inference.** `partitionRows`
-(`src/shared/egress.ts`) splits a window into *ours* / *other clients* / *not
-attributable* on `sourceId` alone. Timing, destination and action class are
-deliberately ignored — any of them would let the page claim a row the ledger does
-not attribute. The label comes from the stored `Connection`, never from the
+**Attribution is exact label match, never inference — and only where `sourceId`
+names a caller.** `partitionRows` (`src/shared/egress.ts`) splits a window into
+*ours* / *other clients* / *not attributable*. What `sourceId` holds depends on
+the row's `sourceType`: a client label (`http`, `sync`), an MCP client id
+(`mcp`), a session or an outside agent's `agent:<captureId>` (`task`) — or, for
+every other type, something that is not a caller at all (a model name, a salted
+chat-channel hash, a tool id, a coverage vector, a boundary hash). So: a row whose
+type bears no caller is in *others*, even with a null `sourceId` (*not
+attributable* presumes someone asked); and **only `http` and `sync` rows can be
+ours**, because those are the only transports this browser originates. A session,
+MCP client or model that happens to share this browser's label is not this
+browser, and a browser labelled `agent:…` keeps its own rows — the `agent:` prefix
+is read only on `task` rows, the only ones the gateway writes it on. Timing,
+destination and action class are deliberately ignored — any of them would let the
+page claim a row the ledger does not attribute. The label comes from the stored `Connection`, never from the
 requesting page. Today every targeted fetch lands in *not attributable*, because
 the gateway hardcodes `sourceId: null` for them; `actionClass` reads `method`
 instead (`items.fetch` versus `sync.run`), which is how the page can still say a
@@ -2704,8 +3826,25 @@ which, from that page's evidence, is the same thing. The page never says
 
 Counts are of ACTIONS, never rows. The gateway's `rowsTotal` includes markers —
 boot markers and outcome markers alike — so the trust-panel summary counts the
-partition instead, and says "at least N" for both figures whenever the page is a
-truncated view of the window.
+partition through `countActions`, which also drops the `boot`, `prune` and
+`degraded` markers that reach the partition (the gateway's own
+`MARKER_SOURCE_TYPES`), and says "at least N" for both figures whenever the page
+is a truncated view of the window.
+
+**Every row is named, by what it is and who it is about.** `actionClass` maps
+each of the gateway's fifteen source types to a class (`Map`, not an object
+literal, so a gateway string like `constructor` finds nothing); `actionLabel`
+names it, and an unknown type is shown as `Other (<type>)`, never a bare "Other".
+The CSS modifier class comes only from the closed `ActionClass`, never from
+`sourceType`. The attribution cell is chosen by type: another client's label
+(`http`/`sync`), `MCP client · id`, `Outside agent · <its own label>` (read from
+the payload head, never the capture id), `Model · name`, `Tool · id`, or nothing
+— a session id, a chat hash and a marker's id name nobody the reader knows.
+`parsePayloadHead` reads the head the gateway writes first on `task` rows —
+`incident`, `agent`, `standingFire`, stripped from the action's own payload so
+none can be forged — and the page shows "Incident <id>" and "Standing rule ·
+<rule>" as text. A summary cut at the gateway's 256-unit cap is invalid JSON and
+yields no tag, never a guess.
 
 ## The command palette (3.1)
 
@@ -2757,6 +3896,12 @@ against the panel's rendered lanes.
   context) comes back as `canRun: false`, so the glossary row renders disabled
   with the panel's own reason and `Enter` cannot send it.
 
+**An agent run on Enter is acceptable; nothing earlier spends one.** It is the
+same gesture weight as the click-to-expand that asks today, after an explicit
+shortcut. Opening, moving the highlight and filtering send nothing to an agent
+(the one `resolve` is a local index read), and only `Enter` or a click on a row
+asks.
+
 The palette sends its own `resolve` rather than borrowing the panel's. Opening
 the palette and then picking a lane costs two loopback resolves; resolve is a
 local index read with no egress, and a worker-side cache to save one would add
@@ -2772,7 +3917,7 @@ inside the command gesture (the activeTab grant outlives the storage await, as
 second `executeScript` call's `args`. That makes the surface-dependent instant
 rows exact from the first frame: Related is withheld on `home`, and Deploy
 readiness is decided by `deployBelongsOnSurface` plus `scope`/`origin`, exactly as
-`appendDeploySection` decides it. Deploy readiness does not wait for resolve and
+`syncDeploySection` decides it. Deploy readiness does not wait for resolve and
 does not depend on its outcome, because the panel mounts the section from the
 recognition alone and `/v1/preflight/deploy` is tokenless.
 
@@ -2834,8 +3979,8 @@ trying to reach. The five arms:
 
 | Intent | Meaning |
 |---|---|
-| `selection` (`define` / `related`) | the context menu's two entries, and the palette's glossary row |
-| `lane` | expand a PAGE lane and ask it; never `glossary` |
+| `selection` (`define` / `related` / `still-used`) | the context menu's three entries, the palette's glossary row and its still-used row |
+| `lane` | expand a page lane, or summon a summoned one, and ask it; never `glossary` or `janitor` |
 | `deploy` | scroll to the deploy-readiness section (it already asks on mount) |
 | `related` | bring the panel up with Related focused |
 | `candidates` | open at the ambiguous-resolve picker |
@@ -2878,18 +4023,44 @@ is released). Until then the mount-time focus on the close button stands.
 
 | Intent | Receives focus |
 |---|---|
-| `lane`, `selection` (define) | that lane's `<summary>` |
+| `lane`, `selection` (define, still-used) | that lane's `<summary>` |
 | `related` | the Related lane's `<summary>` |
 | `candidates` | the first candidate button |
 | `deploy` | the deploy heading, `tabIndex = -1`: it has no control while it reads "Checking deploy readiness..." |
 | any fallback above | the header (`.nimbus-related__heading`, also `tabIndex = -1`) |
 
-**The focus keeper in `paint()`.** `paint()` rebuilds the body, which drops focus
+**The panel body is five permanent hosts.** `createPanel` appends `shellHost`
+(header and lanes), `deployHost`, `prereviewHost`, `incidentHost` and `askHost` to the body once,
+and nothing moves them again. `paint()` rebuilds only `shellHost`; `syncDeploySection` mounts the
+deploy section into `deployHost` on a deploy surface and `unmountDeploySection`
+empties it anywhere else (deleting the section's idempotency key and mount token, so
+a same-ctx return re-asks and a late bind from the old mount renders nothing). The
+ask section (Phase 1.1) lives in `askHost`, so a lane poll never disconnects a
+half-typed question: its value, focus and IME composition survive every repaint.
+`syncPrereviewSection` does the same for the Pre-review section (N8.1) in
+`prereviewHost`, on pull-request pages only. Its key is origin/product/ref — not
+the page URL, so a PR's `/files` tab does not re-ask — and a silent outcome (an
+old gateway, a dismissed scope hint, or `not_a_pr_page` — a page the worker's
+own recognition does not call a pull request) empties the host but keeps the key, so the
+next repaint does not ask again. It re-asks once, when a `not_indexed` answer to
+an ask sent without an item id is followed by a header that now names one.
+`syncIncidentSection` is its twin for the Incident record section (N8.2) in
+`incidentHost`, on the pages `hasIncidentRecord` admits (a PagerDuty incident,
+a Sentry issue, a Monte Carlo alert) only, with the same key, silent-keeps-key
+and one-shot re-ask rules — including the re-ask evaluated when a `not_indexed`
+answer lands after the header already named an item id. The rules are written
+once: `src/panel/scoped-section.ts` is the controller both sections run, and
+each section file is a thin wrapper handing it a spec (message kinds, guards,
+renderers, its own `isNotIndexed`). The worker side shares the same way —
+`src/background/scope-hint-handlers.ts` builds both `insufficient_scope`
+refusals (with the hint's dismissal) and both dismiss answers.
+
+**The focus keeper in `paint()`.** `paint()` rebuilds the shell, which drops focus
 from whatever held it, and an answer repainting a moment after an intent would
 throw focus back to the document. `focusKeeper()` captures the focused element
 before the rebuild and `refinder()` finds its equivalent in the new render: a
-lane `<summary>` by lane id, a candidate button by position, the deploy heading
-(re-appended, not re-created). It runs for any focus on those elements, not only
+lane `<summary>` by lane id, a candidate button by position. Focus in the deploy,
+pre-review, incident or ask host is left alone — those hosts are not rebuilt. It runs for any focus on those elements, not only
 the one an intent placed, so it also holds focus across repaints after an
 ordinary user click. It restores with `preventScroll`, so an unrelated answer
 landing never yanks a reader back to the lane. Any other focused element is
@@ -2902,14 +4073,16 @@ Two behaviours the intent path fixed that predate it, both recorded under
 mount-on-miss path had the race already), and `expandLane` opens a collapsed
 glossary lane when Define arrives on an open panel.
 
-### Two messages, tabs from the sender only
+### Three messages, tabs from the sender only
 
 `src/shared/messages.ts` gains `PaletteIntentRequest {kind:"palette-intent",
 intent}` -> `deliverIntent(sender.tabId, intent)` and `QuickClipRequest
-{kind:"quick-clip", mode}` -> `quickClip(deps, mode, sender.tabId)`, routed by
+{kind:"quick-clip", mode}` -> `quickClip(deps, mode, sender.tabId)` — and, since
+Phase 1.1, `AskPageRequest {kind:"ask-page"}` -> `openExtensionPage("brief.html?tab=" +
+sender.tabId)` — routed by
 `routePalette` (its own slice ahead of `routeSubRouters`, which stays the more
-complex home). **Both take the tab from `sender.tab.id`, never from the payload**,
-the rule `cue-open` set, and both refuse a sender with no tab: the palette runs in
+complex home). **All three take the tab from `sender.tabId`, never from the payload**,
+the rule `cue-open` set, and all three refuse a sender with no tab: the palette runs in
 a page, so a payload tab id would be forgeable by a hostile site, and a palette can
 act only on the page it is drawn on.
 
@@ -2939,9 +4112,8 @@ lives in `mount`'s closure and every listener hangs off one `AbortController`.
   that plants `<div id="nimbus-palette-host">` cannot forge one. Its own host
   means toggle: close and stop. Anything else under the id is removed
   (`querySelectorAll`, every match, as `cue-in-page.ts` does) and the palette
-  mounts fresh, so a decoy cannot swallow the first press. (The panel's own
-  self-toggle has the same gap with a planted `#nimbus-related-host`; that is a
-  pre-existing defect, left for its own small fix.)
+  mounts fresh, so a decoy cannot swallow the first press. The panel's own
+  self-toggle applies the same rule to a planted `#nimbus-related-host`.
 - **Escape precedence.** The panel's Escape is a document-level capture listener.
   The palette's is a **window-level capture** listener, so it fires first and calls
   `stopImmediatePropagation()` and `preventDefault()`. One Esc closes the palette
@@ -2951,7 +4123,10 @@ lives in `mount`'s closure and every listener hangs off one `AbortController`.
   `focusout` closing only when `relatedTarget` is outside the shadow root, not a
   bare `blur`. `Tab` is not trapped: it closes.
 - **Placement.** Top centre, about 480px wide, 16px from the edge on narrow
-  viewports; to the panel's left when the panel is open at mount. Checking once at
+  viewports; to the panel's left when the panel is open at mount, unless the
+  window is narrower than `BESIDE_PANEL_MIN_VIEWPORT` (572px: margin, the
+  palette's 200px minimum, gap, panel), where it centres over both rather than
+  run off the left edge. Checking once at
   mount is enough: anything that opens or closes the panel afterwards moves focus
   out of the palette, which closes it.
 - **The selection survives the palette.** Focusing the input collapses the page

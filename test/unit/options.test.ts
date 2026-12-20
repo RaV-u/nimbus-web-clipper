@@ -43,6 +43,8 @@ const FIXTURE = `
     <button id="trust-ledger-open" type="button">Open Activity</button>
     <input id="preview-toggle" type="checkbox" checked />
     <input id="index-toggle" type="checkbox" />
+    <input id="prereview-hint-toggle" type="checkbox" checked />
+    <input id="incidents-hint-toggle" type="checkbox" checked />
   </section>
 `;
 
@@ -371,6 +373,7 @@ describe("recognised surfaces", () => {
       "gitlab",
       "jenkins",
       "jira",
+      "sentry",
     ]);
   });
 
@@ -744,6 +747,28 @@ describe("trust panel: the activity summary (#trust-ledger)", () => {
     expect(el("trust-ledger").textContent).toContain("2 of them from this browser");
   });
 
+  test("does not count gateway bookkeeping markers as outbound actions", async () => {
+    // A restart and a retention prune are rows in the ledger, not things the
+    // gateway did on anyone's behalf — upstream excludes them from its own count.
+    await bootWith({
+      kind: "egress-window",
+      ok: true,
+      partition: {
+        ours: [{ id: 1, sourceType: "http" }],
+        others: [
+          { id: 2, sourceType: "http" },
+          { id: 3, sourceType: "boot" },
+          { id: 4, sourceType: "prune" },
+        ],
+        unattributable: [],
+      },
+      ourLabel: "MacBook",
+      outcomes: {},
+      rowsTruncated: false,
+    });
+    expect(el("trust-ledger").textContent).toContain("2 outbound actions recorded");
+  });
+
   test("says at-least when the window is truncated, never an exact split", async () => {
     await bootWith({
       kind: "egress-window",
@@ -869,7 +894,7 @@ describe("shortcuts render into Options", () => {
       {
         name: "show_related",
         description: "Show related items in Nimbus",
-        shortcut: "Alt+Shift+R",
+        shortcut: "Alt+Shift+O",
       },
       { name: "clip-page", description: "Clip the current page to Nimbus", shortcut: "" },
     ];
@@ -985,6 +1010,109 @@ describe("index-search toggle", () => {
     await bootOptions();
     const toggle = document.getElementById("index-toggle");
     expect(toggle instanceof HTMLInputElement && toggle.checked).toBe(false);
+  });
+});
+
+describe("pre-review grant-hint toggle", () => {
+  test("a stored dismissal leaves it unchecked", async () => {
+    harness = installChromeMock();
+    harness.storage.set("prereview-hint-dismissed", true);
+    await bootOptions();
+    expect(input("prereview-hint-toggle").checked).toBe(false);
+  });
+
+  test("defaults to checked when nothing is stored", async () => {
+    harness = installChromeMock();
+    await bootOptions();
+    expect(input("prereview-hint-toggle").checked).toBe(true);
+  });
+
+  test("checking it writes dismissed = false", async () => {
+    harness = installChromeMock();
+    harness.storage.set("prereview-hint-dismissed", true);
+    await bootOptions();
+    const toggle = input("prereview-hint-toggle");
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change"));
+    await flush();
+    expect(harness.storage.get("prereview-hint-dismissed")).toBe(false);
+  });
+
+  test("a rejected save puts the checkbox back to what is stored", async () => {
+    harness = installChromeMock();
+    harness.storage.set("prereview-hint-dismissed", true);
+    await bootOptions();
+    harness.storageSet.mockRejectedValue(new Error("quota"));
+    const toggle = input("prereview-hint-toggle");
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change"));
+    await flush();
+    expect(toggle.checked).toBe(false);
+  });
+
+  // Same fail-safe as the preview toggle: an unreadable preference shows the hint.
+  test("stays checked on a read failure", async () => {
+    harness = installChromeMock();
+    harness.storage.set("prereview-hint-dismissed", true);
+    harness.storageGet.mockImplementation(async (key: string) => {
+      if (key === "prereview-hint-dismissed") {
+        throw new Error("storage unavailable");
+      }
+      return { [key]: harness.storage.get(key) };
+    });
+    await bootOptions();
+    expect(input("prereview-hint-toggle").checked).toBe(true);
+  });
+});
+
+describe("incident-record grant-hint toggle", () => {
+  test("a stored dismissal leaves it unchecked", async () => {
+    harness = installChromeMock();
+    harness.storage.set("incidents-hint-dismissed", true);
+    await bootOptions();
+    expect(input("incidents-hint-toggle").checked).toBe(false);
+  });
+
+  test("defaults to checked when nothing is stored", async () => {
+    harness = installChromeMock();
+    await bootOptions();
+    expect(input("incidents-hint-toggle").checked).toBe(true);
+  });
+
+  test("checking it writes dismissed = false", async () => {
+    harness = installChromeMock();
+    harness.storage.set("incidents-hint-dismissed", true);
+    await bootOptions();
+    const toggle = input("incidents-hint-toggle");
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change"));
+    await flush();
+    expect(harness.storage.get("incidents-hint-dismissed")).toBe(false);
+  });
+
+  test("a rejected save puts the checkbox back to what is stored", async () => {
+    harness = installChromeMock();
+    harness.storage.set("incidents-hint-dismissed", true);
+    await bootOptions();
+    harness.storageSet.mockRejectedValue(new Error("quota"));
+    const toggle = input("incidents-hint-toggle");
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change"));
+    await flush();
+    expect(toggle.checked).toBe(false);
+  });
+
+  test("stays checked on a read failure", async () => {
+    harness = installChromeMock();
+    harness.storage.set("incidents-hint-dismissed", true);
+    harness.storageGet.mockImplementation(async (key: string) => {
+      if (key === "incidents-hint-dismissed") {
+        throw new Error("storage unavailable");
+      }
+      return { [key]: harness.storage.get(key) };
+    });
+    await bootOptions();
+    expect(input("incidents-hint-toggle").checked).toBe(true);
   });
 });
 
@@ -1904,5 +2032,80 @@ describe("options: the arms the main flows above never reach", () => {
     await flush();
 
     expect(sentKinds()).not.toContain("brief-log-clear");
+  });
+});
+
+describe("Forget tag history", () => {
+  async function bootForget(reply: (kind: string) => unknown): Promise<void> {
+    harness = installChromeMock();
+    harness.sendMessage.mockImplementation(async (m: unknown) => {
+      const kind = (m as { kind?: string }).kind ?? "";
+      return kind === "tag-history-clear" ? reply(kind) : unpaired;
+    });
+    document.body.innerHTML = `${FIXTURE}<button id="forget-tags" type="button">Forget tag history</button><output id="forget-tags-status"></output>`;
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    await flush();
+  }
+
+  test("a successful clear says so", async () => {
+    await bootForget(() => ({ kind: "tag-history-clear", ok: true }));
+    button("forget-tags").click();
+    await flush();
+    expect(harness.sendMessage).toHaveBeenCalledWith({ kind: "tag-history-clear" });
+    expect(el("forget-tags-status").textContent).toBe("Tag history cleared.");
+  });
+
+  test("a refused clear (ok: false) says it could not", async () => {
+    await bootForget(() => ({ kind: "tag-history-clear", ok: false }));
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Couldn't clear the tag history.");
+  });
+
+  test("a rejected message says it could not", async () => {
+    await bootForget(() => {
+      throw new Error("worker asleep");
+    });
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Couldn't clear the tag history.");
+  });
+
+  test("a malformed reply says it could not", async () => {
+    await bootForget(() => "nope");
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Couldn't clear the tag history.");
+  });
+
+  test("a reply without the clear kind says it could not", async () => {
+    await bootForget(() => ({ ok: true }));
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Couldn't clear the tag history.");
+  });
+
+  test("the previous status is cleared while a later attempt is in flight", async () => {
+    let release: (v: unknown) => void = () => undefined;
+    let first = true;
+    await bootForget(() => {
+      if (first) {
+        first = false;
+        return { kind: "tag-history-clear", ok: true };
+      }
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    });
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Tag history cleared.");
+
+    button("forget-tags").click();
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("");
+    release({ kind: "tag-history-clear", ok: true });
+    await flush();
+    expect(el("forget-tags-status").textContent).toBe("Tag history cleared.");
   });
 });

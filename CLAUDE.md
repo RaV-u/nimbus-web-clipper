@@ -4,22 +4,29 @@
 
 **Nimbus Companion** is the published name (it was "Nimbus Web Clipper" until a
 store-search collision with Nimbus Web Inc's "Web Clipper (Nimbus)" forced a
-rename — see `ROADMAP.md` § The name). The repo slug, package name, Sonar key,
+rename — see `README.md` § The name). The repo slug, package name, Sonar key,
 zip names and the Firefox gecko id keep the old `nimbus-web-clipper` /
 `web-clipper@…` spelling **on purpose**: they are identifiers, not branding.
 
 `nimbus-web-clipper` is a Chrome + Firefox **MV3 browser extension** that clips
-web pages (readable article or selection) into the user's local-first
-[Nimbus](https://github.com/nimbus-agent/Nimbus) index, and surfaces related
-indexed items in an on-demand panel. Phases C1–C10 grew it past clipping: it
-recognises the page you are on (PR / build / issue / incident / source file /
-Confluence page / product dashboard), runs the gateway's agents against it as
-panel lanes — offering only the lanes the paired gateway publishes, whenever it
-can say what those are, and rendering each answer's typed findings, with links
-where they carry one — asks research briefs across your open tabs, reads the
-gateway's egress ledger back as an activity page, and on a PR or build page asks
-the gateway whether the change is safe to deploy, and shows that service's DORA
-metrics with their trends. It is a **thin client**: it
+web pages (readable article — else its main section or visible text — full page,
+selection, or a video's transcript) into
+the user's local-first [Nimbus](https://github.com/nimbus-agent/Nimbus) index,
+and surfaces related indexed items in an on-demand panel. Phases C1–C10 grew it
+past clipping: it recognises the page you are on (PR / build / issue / incident
+/ source file / Confluence page / product dashboard), runs the gateway's agents
+against it as panel lanes — offering only the lanes the paired gateway
+publishes, whenever it can say what those are, and rendering each answer's typed
+findings, with links where they carry one — asks research briefs across your
+open tabs, reads the gateway's egress ledger back as an activity page, and on a
+PR or build page asks the gateway whether the change is safe to deploy, and
+shows that service's DORA metrics with their trends; on a PR page it also shows
+the gateway's pre-review brief (N8.1), and on a PagerDuty incident page the
+gateway's incident record (N8.2), which it also shows on a Sentry issue page
+(N8.7) and a Monte Carlo alert page (N8.8); from the command palette it also asks how your
+services are doing (`excellence`, N8.5). From the popup, the hotkeys and the
+clip menu a tab showing a web PDF is clipped as the PDF's text, the gateway
+downloading it (`docs/architecture.md` § PDF capture). It is a **thin client**: it
 talks only to a Nimbus gateway on `127.0.0.1` over a locked HTTP contract. No
 cloud calls, no telemetry.
 
@@ -47,7 +54,9 @@ shape here.
   current page. Body `{ title?, canonicalUrl?, selection?, limit? }`.
 
 Those three are the original surface. Phases C1–C10 added more. Most sit behind
-their own token scope: `GET /v1/items/resolve` (`resolve`),
+their own token scope: `GET /v1/items/resolve` (`resolve`; its `item.branch`,
+gateway v10.13.0+, is the page branch the deploy verdict checks — absent on an
+older gateway, which falls back to the binding's default branch),
 `GET /v1/items/resolve-file` (`resolve` too — it maps a forge file coordinate
 `{service, repo, refAndPath}` to a path in the reader's own checkout. Landed
 upstream in Nimbus#1447, ships after gateway 7.9.0, and its **presence is the
@@ -58,20 +67,33 @@ holds; its presence is the capability signal too), `GET /v1/services/resolve`
 (`fetch` — an I13 **write**, it causes an outbound provider request),
 `POST /v1/agents/{agent}` + `GET /v1/agents/runs/{id}` + the `GET /v1/agents`
 roster C6 reads to decide which lanes to offer (`agents`), the five
-`/v1/briefs` routes (`briefs`) and the four `/v1/egress` reads (`egress`).
+`/v1/briefs` routes (`briefs`), the four `/v1/egress` reads (`egress`), and
+N8.1's `POST /v1/prereview` (`prereview` — its own scope, **not** `agents`,
+because the brief quotes the owner's own past review text; a read over POST like
+`/v1/clips/related`, not an I13 write; released in gateway v11.25.0, and its
+**presence is the capability signal** — a plain 404 without the `unresolved`
+body means an older gateway, never a version floor), and N8.2's
+`GET /v1/incidents?url=` (`incidents` — a narrow scope of its own, **not**
+`data`: the route shipped under `data` in v11.25.0 and moved to `incidents` in
+Nimbus#2426, released in gateway v12.8.0; a 403 whose gap names
+`data` is a gateway in between and reads as unsupported, never a `data` prompt,
+and a plain 404 means an older gateway — presence is the capability signal), and
+`POST /v1/clips/pdf` (`pdf` — its own scope; the gateway, not the browser,
+downloads the PDF at the URL the worker reads from the tab, Nimbus#2432, invariant
+I65, released in gateway v12.8.0; a plain 404 means an older gateway — **presence
+is the capability signal**, never a version floor).
 Tokenless, on the gateway's public read-only table: `GET /v1/health`,
 `GET /v1/connectors` (per-connector health), and C10's `GET /v1/preflight/deploy`.
 `GET /v1/metrics/dora` and `GET /v1/metrics/stats` (C10.2's DORA page — the
-headline and the trend) sit on that table too. `GET /v1/items/{id}` (the full row,
-body included — read only in the worker, and only its branch crosses into a page)
-left it in gateway **v10.0.0** for a `data` scope this client deliberately does not
-ask for, so it is still sent tokenless and answers only on an older gateway — see
-`docs/architecture.md` § What a verdict's branch is based on.
+headline and the trend) sit on that table too. This client asks for no `data`
+scope and calls no `data`-scoped route.
 **`src/shared/gateway.ts`'s `GATEWAY_PATHS` is the
 single list — read it rather than an enumeration in a doc.** Upstream,
 `clips/api-scopes.ts` sets `LEGACY_SCOPES = ["clip", "briefs"]`, so a browser
 paired before scopes existed lacks `resolve` / `fetch` / `agents` / `egress` and
 gets a 403 the owner clears with `nimbus clip scopes`, without re-pairing.
+`prereview`, `incidents` and `pdf` are not in `LEGACY_SCOPES` either, so every
+browser lacks them until the owner adds them.
 
 Pairing: the owner runs `nimbus clip pair` on the gateway to open a short
 in-memory window (TTL ~120s, attempt-capped, single-use); the extension POSTs the
@@ -124,29 +146,59 @@ monorepo's git history.)
   `feedback.ts`; and the later surfaces — `brief-client.ts`/`brief-handlers.ts`,
   `passage-collect.ts` (the "Add to brief" gesture),
   `egress-client.ts`/`egress-handlers.ts`, `deploy-client.ts`/`deploy-handlers.ts`/`dora-handlers.ts`
-  (C10), `agents-capability.ts` (the C6 roster gate), `item-urls.ts` (C9's item
+  (C10), `prereview-client.ts`/`prereview-handlers.ts` (N8.1 — the handler
+  re-recognises the page and sends only a `pr` page's `resolveUrl`),
+  `incident-client.ts`/`incident-handlers.ts` (N8.2/N8.7/N8.8 — the same gate,
+  for a page `hasIncidentRecord` admits: a PagerDuty `incident`, or a Sentry or
+  Monte Carlo `issue`),
+  `pdf-client.ts`/`pdf-clip.ts` (PDF capture — `postClipPdf`'s single-read reply
+  ladder; `clipPdf`'s post-then-bookmark fallback and `detectPdf`),
+  `agents-capability.ts` (the C6 roster gate), `item-urls.ts` (C9's item
   id → URL resolution), the `*-store.ts` persistence set (`agent-run`,
   `brief-run`, `brief-log`, `passage`, `origin`, `connector-health`,
-  `service-binding`; `keyed-store.ts` holds the shared read guard and write chain
-  — the two run stores use both, `service-binding-store.ts` only the chain, and
-  that file's header says why the array-backed stores keep their own), the three
-  `*-pref(s).ts` toggles, `http-json.ts` (what the gateway clients share: the request
-  timeout, the body read, the scope-gap parse and the scoped-route status
-  ladder, plus the `withLabel` step the handlers apply to that gap),
+  `service-binding`, `tag-history` — the popup's remembered tags, written only by
+  the worker; `keyed-store.ts` holds the shared read guard and write chain
+  — the two run stores use both, `service-binding-store.ts` and
+  `tag-history-store.ts` only the chain, and
+  that file's header says why the array-backed stores keep their own), the six
+  `*-pref(s).ts` toggles (`preview-pref.ts`, `index-pref.ts`, `ambient-prefs.ts`,
+  N8.1's `prereview-pref.ts` — the pre-review scope hint's dismissal — N8.2's
+  `incidents-hint-pref.ts`, the incident record's, and `capture-shape-pref.ts` —
+  the remembered "readable" / "full page" default for a page clip),
+  `http-json.ts` (what the gateway clients share: the request timeout, the body
+  read, the scope-gap parse and the scoped-route status ladder, plus the
+  `withLabel` step the handlers apply to that gap),
   `ambient.ts`, `capture-tab.ts`, `menus.ts`, `palette-open.ts` (the palette hotkey:
   restricted-page badge, then `recognise` → `PaletteInit`)
 - `src/browser/` — the thin typed seam over `chrome.*` (`storage`, `tabs`,
   `scripting`, `runtime`, `action`, `alarms`, `context-menus`, `commands`,
   `permissions`); the only place WebExtension APIs are touched directly
 - `src/capture/` — page capture: `capture-in-page.ts` (injected `capture.js`,
-  Mozilla Readability / selection → `CaptureResult`) + pure `fallback.ts` and
-  `page-meta.ts` (the page's own author/date/site metadata), plus the injected
+  a video transcript / Mozilla Readability / main section / page text /
+  full-page text / selection → `CaptureResult`, async) + pure `fallback.ts` (the
+  bookmark, only for a page with no text), `full-page.ts` (visible text, the
+  thin measure, the full-page normaliser and 200,000-character cap),
+  `main-section.ts` (the page's marked main section, inside open shadow roots
+  too), `composed-text.ts` (visible text read through open shadow roots in
+  rendered order, `innerText` when the page has none), `dom-read.ts` (the
+  prototype-safe DOM reads a hostile page cannot clobber), `settle.ts` (the wait
+  for a still-rendering page, only when the first read finds nothing or a page that
+  is not an article still has a thin `<main>`) and `page-meta.ts`
+  (the page's own author/date/site metadata), the video transcript readers —
+  `youtube-transcript.ts` (YouTube's own transcript panel, its selectors in one
+  dated table), `html5-track.ts` (a page-declared `<track>`, switched to
+  `hidden` and back) and `transcript-text.ts` (cue cleaning and paragraphs); the
+  page loads its own captions, the extension fetches nothing — plus the injected
   result toast (`toast-in-page.ts` → `toast.js`, pure `toast-view.ts`)
 - `src/panel/` — the injected related-items + agent-lane panel (`panel-in-page.ts`
   → `panel.js`, pure `panel-view.ts`), the pure `header-state.ts` (resolve response →
   header) and `lane-input.ts` (`visibleLanes` — the one lane list the panel and the
   palette share), its per-lane typed-answer renderers in `findings/` (C8) and the
-  deploy-readiness section in `deploy/` (C10), plus the ambient cue
+  deploy-readiness section in `deploy/` (C10), the Pre-review section in
+  `prereview/` (N8.1), the Incident record section in `incident/` (N8.2, N8.7, N8.8), the
+  scope hint both of those share in `scope-hint.ts`, and the "Ask about this
+  page" section in `ask/` (1.1), the `excellence` answer's renderer in
+  `findings/excellence-view.ts` (N8.5), plus the ambient cue
   (`cue-in-page.ts` → `cue.js`, pure `cue-view.ts`) and `related-groups.ts`
 - `src/palette/` — the command palette (3.1): `palette-in-page.ts` → `palette.js`,
   pure `palette-view.ts` (rows + key reducer), `palette-css.ts`
@@ -157,8 +209,9 @@ monorepo's git history.)
 - `src/dora/` — the DORA metrics page (C10.2): `dora.ts` → `dora.js` +
   `dora.html`/`dora.css`, pure `dora-view.ts`, `dora-format.ts`, `sparkline.ts`
 - `src/popup/` — toolbar popup (clip page / clip selection + tags + status) plus the
-  pure `queue-view.ts` (offline-queue manager rendering) and `lookup-view.ts`
-  (the never-clip-twice line)
+  pure `queue-view.ts` (offline-queue manager rendering), `lookup-view.ts`
+  (the never-clip-twice line) and `tag-suggestions.ts` (the recent-tag chips), and `pdf-view.ts` (the PDF confirm and
+  scope guidance)
 - `src/options/` — options page (gateway URL + 6-digit code → pairing form) plus the
   pure views it composes: `connection-view.ts` (pairing status + unpair),
   `setup-view.ts`, `surfaces-view.ts`, `shortcuts-view.ts`,
@@ -167,8 +220,12 @@ monorepo's git history.)
 - `src/shared/` — pure modules shared across entries (`types.ts` cross-module
   types, `clip.ts` tag parsing + payload builder, `gateway.ts` endpoints +
   loopback origin validation, `messages.ts` typed message envelope + guards,
-  `queue.ts`, `related.ts`, `origins.ts` + `recognise/` (page recognition —
-  one module per product behind a registry table), `canonical.ts`,
+  `queue.ts`, `pdf.ts` (PDF detection table, the closed `PdfClipError` →
+  `{ bookmark, text }` record and the line composer), `clip-messages.ts` (the
+  clip outcome wording the popup, toast and PDF lines share), `related.ts`, `incident.ts`, `excellence.ts` (the `excellence` answer's guard), `origins.ts` + `recognise/` (page recognition —
+  one module per product behind a registry table), `tag-history.ts` (the one tag predicate + merge/parse of the remembered tags),
+  `transcript-wording.ts` / `fallback-wording.ts` (what a transcript or a
+  no-article clip is called, on every surface), `canonical.ts`,
   `preview.ts`, `brief.ts`, `passage.ts`, `egress.ts`, `panel-host.ts` (the panel/palette
   hand-off: `PanelIntent`, `PaletteInit`, `samePage`), …) —
   `ls src/shared` is the current list, not this parenthesis
@@ -190,16 +247,19 @@ monorepo's git history.)
   workspace for work in flight — specs, plans and review notes are all **pruned
   once the feature ships** and live on in git history, so anything still true
   after delivery must be written into `architecture.md` (or this file) BEFORE
-  its spec is deleted, never left only in the spec (today it holds the spec of
-  the feature in flight — currently C11.2's on-call brief — plus the 3.1 command
-  palette's design and review, which still await their prune);
+  its spec is deleted, never left only in the spec (between features the
+  directory is empty);
   `development.md` is the dev-load guide plus the per-feature
   manual-verification checklists, whose steps are labelled — as each is
   triaged — covered by an e2e suite, human-only, or not yet automated;
   `store/` holds the store listing + publishing docs
-- `ROADMAP.md` (repo root) — the vision-first roadmap: north star, the four
-  pillars, and contributor-ready phases (each feature a brief with touches +
-  done-when) ordered client-buildable-first → needs-gateway → ecosystem
+- `ROADMAP.md` (repo root) — only what is not built yet: a coverage map of the
+  gateway's capabilities and whether the browser reaches each, Phase 1 (gaps the
+  gateway already serves over HTTP), N-phases that follow the open Nimbus phases
+  under Nimbus's own numbers, and the upstream asks. Shipped work is not listed
+  there — `CHANGELOG.md` and `docs/architecture.md` hold it — and
+  `doc-references.test.ts` fails on any anchor link into the roadmap that names
+  no heading
 
 ## Direction
 
@@ -209,9 +269,13 @@ handling in `src/background/` are currently hand-rolled here — and duplicated 
 one spec-driven, multi-language package that every surface consumes via small
 per-runtime adapters. It is still only a proposal: `@nimbus-dev/sdk` itself
 ships today — it is the connector/extension authoring contract, and this repo
-takes the agents' answer types from it, type-only (`oncall`'s is the one local
-exception: the SDK has no `OncallBrief` yet, so `findings-guards.ts` mirrors the
-gateway's type by hand) — but the SDK repo's own
+takes the agents' answer types from it, type-only. Four local exceptions mirror
+a gateway type by hand because the SDK does not carry it yet: `oncall`'s
+`OncallBrief` (in `findings-guards.ts`), N8.1's `PrereviewBrief` (in
+`src/shared/prereview.ts`) and N8.2's `IncidentView` (in
+`src/shared/incident.ts` — only the parts of the gateway's `IncidentRecordV1`
+the panel renders) and N8.5's `ExcellenceBrief` (in
+`src/shared/excellence.ts`); the last three are gateway-local upstream — but the SDK repo's own
 roadmap carries no gateway client yet. This repo would be its first consumer
 and proof surface:
 once such a client lands, `gateway-client.ts` / `handlers.ts` / `connection-store.ts`

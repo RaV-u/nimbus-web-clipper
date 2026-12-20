@@ -8,6 +8,24 @@ import type { AgentLane, Recognition } from "./types.ts";
 
 /** The id of the panel's host element in the page. */
 export const PANEL_HOST_ID = "nimbus-related-host";
+/** The id of the shortcut toast's host element (`toast-in-page.ts`). */
+export const TOAST_HOST_ID = "nimbus-toast-host";
+/** The id of the ambient cue's host element (`cue-in-page.ts`). */
+export const CUE_HOST_ID = "nimbus-cue-host";
+/** The id of the command palette's host element (`palette-in-page.ts`). */
+export const PALETTE_HOST_ID = "nimbus-palette-host";
+
+/**
+ * Every host element the extension mounts in a page, exactly. Capture never
+ * reads text from one or counts its changes as the page's; a page's own
+ * element whose id merely starts `nimbus-` (Nimbus Note, a theme) is the page's.
+ */
+export const OWN_HOST_IDS: ReadonlySet<string> = new Set([
+  PANEL_HOST_ID,
+  TOAST_HOST_ID,
+  CUE_HOST_ID,
+  PALETTE_HOST_ID,
+]);
 
 /**
  * What a context-menu selection hands the panel — the `selection` arm of
@@ -33,8 +51,10 @@ export interface PanelSelection {
    *   lane still appears, collapsed and unrun: the term is now visible to the
    *   panel, but nobody asked for a definition, and spending an agent run on an
    *   unasked question is how ambient UI earns its reputation for noise.
+   * - `still-used` — ask the `janitor` lane about this selection as a resource
+   *   id. Sets the panel's resource, never its term (no glossary lane appears).
    */
-  readonly intent: "define" | "related";
+  readonly intent: "define" | "related" | "still-used";
 }
 
 /**
@@ -42,7 +62,8 @@ export interface PanelSelection {
  *
  * - `selection` — the context menu's two entries, and the palette's glossary
  *   row (which sends `define` with the text it saved at mount).
- * - `lane` — expand a PAGE lane and ask it. Never a term lane: the guard
+ * - `lane` — expand a page lane, or summon a summoned one (`huddle`, `excellence`), and ask it.
+ *   Never a term lane: the guard
  *   (`isPanelIntent`, shared/messages.ts) refuses one, because a term lane's
  *   question is the selection, and that arrives as a `selection` intent.
  * - `deploy` — scroll to the deploy-readiness section.

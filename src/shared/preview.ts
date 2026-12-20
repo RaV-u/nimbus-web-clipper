@@ -5,8 +5,22 @@
 // about to send, not from a second description of it.
 import type { CanonicalRejection } from "./canonical.ts";
 import type { ClipPayload } from "./clip.ts";
+import { FALLBACK_MODE, FALLBACK_NOTICE } from "./fallback-wording.ts";
 import { joinPassages } from "./passage.ts";
-import type { ClipSource, FetchTarget } from "./types.ts";
+import {
+  TRANSCRIPT_CAP_NOTICE,
+  TRANSCRIPT_KEPT_CHARS,
+  TRANSCRIPT_MODE,
+  TRANSCRIPT_NOTICE,
+} from "./transcript-wording.ts";
+import {
+  type CaptureFallback,
+  type CaptureShape,
+  type ClipSource,
+  type FetchTarget,
+  MAX_FULL_PAGE_CHARS,
+  type TranscriptSource,
+} from "./types.ts";
 
 /** How much body text the preview shows. The FULL body is still what is sent. */
 export const EXCERPT_CHARS = 300;
@@ -22,6 +36,13 @@ export interface ClipPreview {
   /** Length of the WHOLE body, not the excerpt — see buildClipPreview. */
   readonly bodyLength: number;
   readonly truncated: boolean;
+  /** Plain sentences shown above the excerpt, one paragraph each. */
+  readonly notices?: readonly string[];
+  /**
+   * Set only for a transcript longer than Nimbus keeps: how many characters of
+   * the (fully sent) body Nimbus keeps.
+   */
+  readonly keepsChars?: number;
 }
 
 export interface FetchPreview {
@@ -55,6 +76,54 @@ const CANONICAL_NOTICE: Record<CanonicalRejection, string> = {
   "bad-scheme":
     "This page's canonical address wasn't a web address; Nimbus used the address above.",
 };
+
+/**
+ * The Mode row's value: the wire mode, plus the shape for an article when the
+ * caller knows it. The shape is not on the wire — a full-page clip is still
+ * `mode: "article"` — so this row is the only place the user sees which one
+ * they are about to send.
+ */
+function modeValue(
+  mode: ClipPayload["mode"],
+  shape: CaptureShape | undefined,
+  transcript: TranscriptSource | undefined,
+  fallback: CaptureFallback | undefined,
+): string {
+  if (mode === "article" && transcript !== undefined) {
+    return TRANSCRIPT_MODE;
+  }
+  if (mode === "article" && fallback !== undefined) {
+    return FALLBACK_MODE[fallback];
+  }
+  if (mode !== "article" || shape === undefined) {
+    return mode;
+  }
+  return shape === "full" ? "article (full page)" : "article (readable)";
+}
+
+/** Locale-pinned, so what a test asserts is what every reader sees. */
+const CUT_NOTICE = `The page's text was cut at ${MAX_FULL_PAGE_CHARS.toLocaleString("en-US")} characters.`;
+
+/**
+ * A full-page body that hit `MAX_FULL_PAGE_CHARS`. A capped body is the cap (or
+ * the cap plus one, keeping a surrogate pair whole) followed by "…", so it is
+ * always longer than the cap; an uncapped body never is — even one that ends in
+ * a literal "…".
+ */
+function wasCut(
+  body: string,
+  shape: CaptureShape | undefined,
+  transcript: TranscriptSource | undefined,
+  fallback: CaptureFallback | undefined,
+): boolean {
+  // A transcript is never "the page's text": its cap is Nimbus's, said in a notice.
+  return (
+    transcript === undefined &&
+    (shape === "full" || fallback !== undefined) &&
+    body.length > MAX_FULL_PAGE_CHARS &&
+    body.endsWith("…")
+  );
+}
 
 /**
  * The `source` rows, one per field the gateway will receive.
@@ -115,6 +184,9 @@ function sourceFields(source: ClipSource | undefined): PreviewField[] {
 export function buildClipPreview(
   payload: ClipPayload,
   canonicalRejected?: CanonicalRejection,
+  shape?: CaptureShape,
+  transcript?: TranscriptSource,
+  fallback?: CaptureFallback,
 ): ClipPreview {
   // Built as ONE literal rather than a sequence of pushes, because every comment
   // below is about POSITION — "directly beneath URL", "after Tags" — and row order
@@ -135,7 +207,10 @@ export function buildClipPreview(
     ...(canonicalRejected !== undefined && payload.canonicalUrl === undefined
       ? [{ label: "Note", value: CANONICAL_NOTICE[canonicalRejected] }]
       : []),
-    { label: "Mode", value: payload.mode },
+    { label: "Mode", value: modeValue(payload.mode, shape, transcript, fallback) },
+    ...(wasCut(payload.body, shape, transcript, fallback)
+      ? [{ label: "Cut", value: CUT_NOTICE }]
+      : []),
     // The word "none", not an empty string: a blank cell reads as a rendering bug,
     // and the same reasoning already governs the shortcuts readout's "Not set".
     { label: "Tags", value: payload.tags.length === 0 ? "none" : payload.tags.join(", ") },
@@ -144,11 +219,20 @@ export function buildClipPreview(
     ...sourceFields(payload.source),
   ];
   const truncated = payload.body.length > EXCERPT_CHARS;
+  const overKept = transcript !== undefined && payload.body.length > TRANSCRIPT_KEPT_CHARS;
+  let notices: readonly string[] | undefined;
+  if (transcript !== undefined) {
+    notices = overKept ? [TRANSCRIPT_NOTICE, TRANSCRIPT_CAP_NOTICE] : [TRANSCRIPT_NOTICE];
+  } else if (fallback !== undefined) {
+    notices = [FALLBACK_NOTICE[fallback]];
+  }
   return {
     fields,
     excerpt: truncated ? payload.body.slice(0, EXCERPT_CHARS) : payload.body,
     bodyLength: payload.body.length,
     truncated,
+    ...(notices === undefined ? {} : { notices }),
+    ...(overKept ? { keepsChars: TRANSCRIPT_KEPT_CHARS } : {}),
   };
 }
 

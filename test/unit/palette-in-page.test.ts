@@ -370,6 +370,16 @@ describe("ARIA and placement", () => {
     expect(dialog()?.classList.contains("nimbus-palette--beside-panel")).toBe(true);
   });
 
+  it("sits beside an open panel even behind a decoy planted first under its id", async () => {
+    respond(RESOLVED_PR);
+    plantPanel({ pinnedUrl: "https://elsewhere.test/", chosenId: null });
+    const decoy = document.createElement("div");
+    decoy.id = PANEL_HOST_ID;
+    document.documentElement.prepend(decoy);
+    (await load())({ recognition: PR });
+    expect(dialog()?.classList.contains("nimbus-palette--beside-panel")).toBe(true);
+  });
+
   it("sits top-centre with no panel", async () => {
     respond(RESOLVED_PR);
     (await load())({ recognition: PR });
@@ -531,7 +541,158 @@ describe("resolve", () => {
   });
 });
 
+describe("What has my team been doing?", () => {
+  const TEAM = "What has my team been doing?";
+  const PR_WITH_HUDDLE = { ...RESOLVED_PR, offeredLanes: ["impact", "expert", "huddle"] };
+  const UNRECOGNISED_WITH_HUDDLE = { ...UNRECOGNISED, offeredLanes: ["glossary", "huddle"] };
+
+  it("is offered on a recognised page whose gateway serves it", async () => {
+    respond(PR_WITH_HUDDLE);
+    (await load())({ recognition: PR });
+    await settle();
+    expect(rowTitles()).toContain(TEAM);
+  });
+
+  it("is offered on a page no recogniser knows", async () => {
+    respond(UNRECOGNISED_WITH_HUDDLE);
+    (await load())({ recognition: NONE });
+    await settle();
+    expect(rowTitles()).toContain(TEAM);
+  });
+
+  it("is not offered when the gateway does not serve it", async () => {
+    respond(RESOLVED_PR);
+    (await load())({ recognition: PR });
+    await settle();
+    expect(rowTitles()).not.toContain(TEAM);
+  });
+
+  it("is not offered when the roster could not be read", async () => {
+    respond(UNRECOGNISED);
+    (await load())({ recognition: NONE });
+    await settle();
+    expect(rowTitles()).not.toContain(TEAM);
+  });
+
+  it("choosing it sends the huddle lane intent", async () => {
+    respond(UNRECOGNISED_WITH_HUDDLE);
+    (await load())({ recognition: NONE });
+    await settle();
+    typeFilter("team");
+    press("Enter");
+    await vi.waitFor(() => {
+      expect(sent).toHaveLength(1);
+    });
+    expect(sent[0]?.message).toEqual({
+      kind: "palette-intent",
+      intent: { kind: "lane", lane: "huddle" },
+    });
+  });
+});
+
+describe("How are my services doing?", () => {
+  const SERVICES = "How are my services doing?";
+  const WITH_BOTH = { ...UNRECOGNISED, offeredLanes: ["glossary", "huddle", "excellence"] };
+
+  it("is offered after the team row when the gateway serves both", async () => {
+    respond(WITH_BOTH);
+    (await load())({ recognition: NONE });
+    await settle();
+    const titles = rowTitles();
+    expect(titles).toContain(SERVICES);
+    expect(titles.indexOf(SERVICES)).toBe(titles.indexOf("What has my team been doing?") + 1);
+  });
+
+  it("is not offered when the roster omits it", async () => {
+    respond({ ...UNRECOGNISED, offeredLanes: ["glossary", "huddle"] });
+    (await load())({ recognition: NONE });
+    await settle();
+    expect(rowTitles()).not.toContain(SERVICES);
+  });
+
+  it("is not offered when the roster could not be read (no offeredLanes)", async () => {
+    respond({ ...UNRECOGNISED });
+    (await load())({ recognition: NONE });
+    await settle();
+    expect(rowTitles()).not.toContain(SERVICES);
+  });
+
+  it("choosing it sends the excellence lane intent", async () => {
+    respond({ ...UNRECOGNISED, offeredLanes: ["glossary", "excellence"] });
+    (await load())({ recognition: NONE });
+    await settle();
+    typeFilter("services");
+    press("Enter");
+    await vi.waitFor(() => {
+      expect(sent).toHaveLength(1);
+    });
+    expect(sent[0]?.message).toEqual({
+      kind: "palette-intent",
+      intent: { kind: "lane", lane: "excellence" },
+    });
+  });
+});
+
+describe("Is this resource still used?", () => {
+  const TITLE = "Is this resource still used?";
+  const OFFERING = { ...UNRECOGNISED, offeredLanes: ["glossary", "janitor"] };
+
+  function withSelection(text: string): void {
+    vi.spyOn(window, "getSelection").mockReturnValue({
+      toString: () => text,
+      rangeCount: 0,
+      removeAllRanges: () => undefined,
+      addRange: () => undefined,
+    } as unknown as Selection);
+  }
+
+  it("is offered for a selected resource id when the gateway serves it", async () => {
+    withSelection("arn:aws:s3:::legacy");
+    respond(OFFERING);
+    (await load())({ recognition: NONE });
+    await settle();
+    expect(rowTitles()).toContain(TITLE);
+  });
+
+  it("is not offered with nothing selected", async () => {
+    withSelection("");
+    respond(OFFERING);
+    (await load())({ recognition: NONE });
+    await settle();
+    expect(rowTitles()).not.toContain(TITLE);
+  });
+
+  it("choosing it sends the selection as a still-used intent", async () => {
+    withSelection("arn:aws:s3:::legacy");
+    respond(OFFERING);
+    (await load())({ recognition: NONE });
+    await settle();
+    typeFilter("still used");
+    press("Enter");
+    await vi.waitFor(() => {
+      expect(sent).toHaveLength(1);
+    });
+    expect(sent[0]?.message).toEqual({
+      kind: "palette-intent",
+      intent: { kind: "selection", text: "arn:aws:s3:::legacy", intent: "still-used" },
+    });
+  });
+});
+
 describe("keys", () => {
+  it("choosing Ask about this page sends exactly {kind:'ask-page'} and closes the palette", async () => {
+    respond(RESOLVED_PR);
+    (await load())({ recognition: PR });
+    await settle();
+    typeFilter("Ask");
+    press("Enter");
+    await vi.waitFor(() => {
+      expect(sent).toHaveLength(1);
+    });
+    expect(sent[0]?.message).toEqual({ kind: "ask-page" });
+    expect(sent[0]?.hostPresent).toBe(false);
+  });
+
   it("ArrowDown + Enter on a lane row removes the host, then sends the lane intent", async () => {
     respond(RESOLVED_PR);
     (await load())({ recognition: PR });
@@ -773,6 +934,46 @@ describe("pointer and focus", () => {
     fire(d, "focusout", { relatedTarget: b });
     expect(hosts()).toHaveLength(0);
     expect(document.activeElement).toBe(b);
+  });
+
+  // A click on plain page text moves focus to nothing, so its focusout carries a
+  // null relatedTarget — the same as Esc. The press itself is what says the user
+  // chose somewhere on the page: it closes as `leave`, before the browser moves
+  // the caret, and the old selection is never restored over the click.
+  it("a real press on the page closes without restoring the old selection over it", async () => {
+    respond(RESOLVED_PR);
+    document.body.innerHTML = "<p id='one'>Local first</p><p id='two'>elsewhere</p>";
+    const one = document.getElementById("one")?.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(one, 0);
+    range.setEnd(one, 5);
+    window.getSelection()?.addRange(range);
+    (await load())({ recognition: PR });
+    window.getSelection()?.removeAllRanges(); // what focusing the input did
+    const two = document.getElementById("two") as HTMLElement;
+
+    const outside = fakeEvent({ type: "pointerdown", target: two, composedPath: () => [two] });
+    deliver(live(window, "pointerdown", true), outside);
+
+    expect(hosts()).toHaveLength(0);
+    expect(window.getSelection()?.toString()).toBe("");
+  });
+
+  it("a press inside the palette, or an untrusted one, leaves it open", async () => {
+    respond(RESOLVED_PR);
+    (await load())({ recognition: PR });
+    const host = hosts()[0] as HTMLElement;
+    const inside = fakeEvent({ type: "pointerdown", target: host, composedPath: () => [host] });
+    deliver(live(window, "pointerdown", true), inside);
+    expect(hosts()).toHaveLength(1);
+    const forged = fakeEvent({
+      type: "pointerdown",
+      target: document.body,
+      composedPath: () => [document.body],
+      isTrusted: false,
+    });
+    deliver(live(window, "pointerdown", true), forged);
+    expect(hosts()).toHaveLength(1);
   });
 
   it("Escape refocuses the element active at mount", async () => {

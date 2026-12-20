@@ -22,6 +22,8 @@
 // use for in the first place. The two halves fit together - the guard is only
 // ever as strict as the projection makes it, and the projection is kept
 // exactly as wide as the lane needs, no wider.
+
+import { excellenceFindingsFrom } from "./excellence.ts";
 import type {
   CatchupFindings,
   CatchupItem,
@@ -37,9 +39,13 @@ import type {
   GlossaryFindings,
   GlossaryMatchedVia,
   GlossarySourceRef,
+  HuddleFindings,
+  HuddleItem,
+  HuddleOmitted,
   ImpactFinding,
   ImpactFindings,
   ItemUrlMap,
+  JanitorFindings,
   LaneFindings,
   OncallFindings,
   OncallLink,
@@ -992,7 +998,203 @@ const LANE_PARSERS: Record<AgentLane, (raw: Record<string, unknown>) => LaneFind
     catchup: catchupFindingsFrom,
     ownership: ownershipFindingsFrom,
     oncall: oncallFindingsFrom,
+    huddle: huddleFindingsFrom,
+    excellence: excellenceFindingsFrom,
+    janitor: janitorFindingsFrom,
   };
+
+// The `huddle` guard rebuilds every object field by field, so a contribution's
+// `peerId` - and anything else the wire carries - never reaches the projection,
+// and the output parses back to itself for `sanitiseState`. It also BOUNDS the
+// answer (see `HuddleFindings`): repeats dropped, each group's newest
+// `HUDDLE_GROUP_MAX` kept and the rest counted, snippets shortened. Every step is
+// a no-op on its own output, which is what keeps the guard idempotent.
+
+/** Items kept per group (pull requests, tickets, incidents) per teammate. */
+export const HUDDLE_GROUP_MAX = 5;
+/** A shortened snippet's length in characters, before its ellipsis. */
+export const HUDDLE_SNIPPET_MAX = 140;
+
+function shortSnippet(snippet: string): string {
+  return snippet.length > HUDDLE_SNIPPET_MAX + 1
+    ? `${snippet.slice(0, HUDDLE_SNIPPET_MAX)}…`
+    : snippet;
+}
+
+/** Repeats out, newest first, at most `HUDDLE_GROUP_MAX` kept; returns what was dropped. */
+function boundGroup(items: readonly HuddleItem[]): {
+  readonly kept: readonly HuddleItem[];
+  readonly dropped: number;
+} {
+  const seen = new Set<string>();
+  const unique: HuddleItem[] = [];
+  for (const it of items) {
+    const key = JSON.stringify([it.title, it.service, it.modifiedAt]);
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(it);
+    }
+  }
+  unique.sort((a, b) => b.modifiedAt - a.modifiedAt);
+  return {
+    kept: unique.slice(0, HUDDLE_GROUP_MAX),
+    dropped: Math.max(0, unique.length - HUDDLE_GROUP_MAX),
+  };
+}
+
+/** Absent on the wire (nothing omitted yet); present, and validated, on a projection. */
+function huddleOmittedFrom(v: unknown): HuddleOmitted | undefined {
+  if (v === undefined) {
+    return { prs: 0, tickets: 0, incidents: 0 };
+  }
+  if (!isObject(v) || !isCount(v["prs"]) || !isCount(v["tickets"]) || !isCount(v["incidents"])) {
+    return undefined;
+  }
+  return { prs: v["prs"], tickets: v["tickets"], incidents: v["incidents"] };
+}
+
+function huddleItemFrom(v: unknown): HuddleItem | undefined {
+  if (
+    !isObject(v) ||
+    typeof v["title"] !== "string" ||
+    typeof v["snippet"] !== "string" ||
+    typeof v["service"] !== "string" ||
+    typeof v["modifiedAt"] !== "number" ||
+    !Number.isFinite(v["modifiedAt"])
+  ) {
+    return undefined;
+  }
+  return {
+    title: v["title"],
+    snippet: shortSnippet(v["snippet"]),
+    service: v["service"],
+    modifiedAt: v["modifiedAt"],
+  };
+}
+
+function huddleItemsFrom(v: unknown): readonly HuddleItem[] | undefined {
+  if (!Array.isArray(v)) {
+    return undefined;
+  }
+  const out: HuddleItem[] = [];
+  for (const el of v) {
+    const item = huddleItemFrom(el);
+    if (item === undefined) {
+      return undefined;
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+type HuddleContributionView = HuddleFindings["contributions"][number];
+
+function huddleContributionFrom(v: unknown): HuddleContributionView | undefined {
+  if (!isObject(v) || !isNullableString(v["who"])) {
+    return undefined;
+  }
+  const prs = huddleItemsFrom(v["prs"]);
+  const tickets = huddleItemsFrom(v["tickets"]);
+  const incidents = huddleItemsFrom(v["incidents"]);
+  const omitted = huddleOmittedFrom(v["omitted"]);
+  if (
+    prs === undefined ||
+    tickets === undefined ||
+    incidents === undefined ||
+    omitted === undefined
+  ) {
+    return undefined;
+  }
+  const p = boundGroup(prs);
+  const t = boundGroup(tickets);
+  const i = boundGroup(incidents);
+  return {
+    who: v["who"],
+    prs: p.kept,
+    tickets: t.kept,
+    incidents: i.kept,
+    omitted: {
+      prs: omitted.prs + p.dropped,
+      tickets: omitted.tickets + t.dropped,
+      incidents: omitted.incidents + i.dropped,
+    },
+  };
+}
+
+export function huddleFindingsFrom(raw: Record<string, unknown>): HuddleFindings | undefined {
+  const query = raw["query"];
+  if (!isObject(query)) {
+    return undefined;
+  }
+  const sinceMs = query["sinceMs"];
+  if (typeof sinceMs !== "number" || !Number.isFinite(sinceMs) || sinceMs <= 0) {
+    return undefined;
+  }
+  if (!Array.isArray(raw["contributions"])) {
+    return undefined;
+  }
+  const contributions: HuddleContributionView[] = [];
+  for (const el of raw["contributions"]) {
+    const c = huddleContributionFrom(el);
+    if (c === undefined) {
+      return undefined;
+    }
+    contributions.push(c);
+  }
+  return { kind: "huddle", query: { sinceMs }, contributions };
+}
+
+// The `janitor` guard rebuilds every object, so a touch's `peerId`, the echoed
+// `resourceRef` and `cleanupAction` never reach the projection; idempotent over
+// its own output for `sanitiseState`.
+type JanitorTouchView = JanitorFindings["peersTouched"][number];
+
+function janitorTouchFrom(v: unknown): JanitorTouchView | undefined {
+  if (!isObject(v) || !isNullableString(v["who"])) {
+    return undefined;
+  }
+  const days = v["lastSeenDaysAgo"];
+  if (days !== null && !isCount(days)) {
+    return undefined;
+  }
+  return { who: v["who"], lastSeenDaysAgo: days };
+}
+
+export function janitorFindingsFrom(raw: Record<string, unknown>): JanitorFindings | undefined {
+  const query = raw["query"];
+  if (!isObject(query)) {
+    return undefined;
+  }
+  const idleDays = query["idleDays"];
+  if (!isCount(idleDays) || idleDays < 1) {
+    return undefined;
+  }
+  const { idle, proposalSuppressed, peersClear } = raw;
+  if (
+    typeof idle !== "boolean" ||
+    typeof proposalSuppressed !== "boolean" ||
+    !isCount(peersClear) ||
+    !Array.isArray(raw["peersTouched"])
+  ) {
+    return undefined;
+  }
+  const peersTouched: JanitorTouchView[] = [];
+  for (const el of raw["peersTouched"]) {
+    const touch = janitorTouchFrom(el);
+    if (touch === undefined) {
+      return undefined;
+    }
+    peersTouched.push(touch);
+  }
+  return {
+    kind: "janitor",
+    query: { idleDays },
+    idle,
+    proposalSuppressed,
+    peersClear,
+    peersTouched,
+  };
+}
 
 /**
  * Narrow a raw `findings` payload against the lane that asked for it.

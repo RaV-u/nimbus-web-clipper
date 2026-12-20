@@ -7,6 +7,8 @@ import {
   laneRequestInput,
   lanesFor,
   laneTitle,
+  resourceRefusal,
+  resourceStateFrom,
   showsRelated,
   type TermState,
   termStateFrom,
@@ -26,6 +28,8 @@ function ctx(over: Partial<LaneContext> = {}): LaneContext {
     term: NO_TERM,
     offered: null,
     connectorHealthy: true,
+    summoned: [],
+    resource: { kind: "none" },
     ...over,
   };
 }
@@ -313,5 +317,182 @@ describe("visibleLanes and showsRelated", () => {
     expect(showsRelated(ctx({ surfaceKind: "home" }))).toBe(false);
     expect(showsRelated(ctx({ surfaceKind: "pr" }))).toBe(true);
     expect(showsRelated(ctx({ surfaceKind: null }))).toBe(true);
+  });
+});
+
+describe("a summoned lane", () => {
+  it("shows huddle only when summoned and offered", () => {
+    expect(lanesFor(ctx({ summoned: ["huddle"], offered: ["huddle", "why"] }))).toContain("huddle");
+  });
+
+  it("fails closed on an unknown roster, even when summoned", () => {
+    expect(lanesFor(ctx({ summoned: ["huddle"], offered: null }))).not.toContain("huddle");
+  });
+
+  it("does not show huddle unless summoned, on any surface", () => {
+    for (const surfaceKind of [
+      "pr",
+      "issue",
+      "incident",
+      "home",
+      "file",
+      "build",
+      "doc",
+      null,
+    ] as const) {
+      expect(lanesFor(ctx({ surfaceKind, offered: ["huddle"] }))).not.toContain("huddle");
+    }
+  });
+
+  it("needs no recognised page and no subject", () => {
+    expect(
+      lanesFor(
+        ctx({ surfaceKind: null, pageSubject: false, summoned: ["huddle"], offered: ["huddle"] }),
+      ),
+    ).toEqual(["huddle"]);
+  });
+
+  it("still shows a page lane when the roster is unknown", () => {
+    expect(lanesFor(ctx({ summoned: ["huddle"], offered: null }))).toContain("why");
+  });
+
+  it("sends nothing from the page with a summoned lane", () => {
+    expect(laneRequestInput("huddle", ctx({ pickedItemId: "x", summoned: ["huddle"] }))).toEqual(
+      {},
+    );
+  });
+
+  it("is titled as the question it answers", () => {
+    expect(laneTitle("huddle", null, NO_TERM)).toBe("What has my team been doing?");
+    expect(laneTitle("huddle", "issue", NO_TERM)).toBe("What has my team been doing?");
+  });
+
+  it("shows excellence only when summoned and offered, after huddle", () => {
+    const both = lanesFor(
+      ctx({ summoned: ["excellence", "huddle"], offered: ["huddle", "excellence"] }),
+    );
+    expect(both).toEqual(["huddle", "excellence"]);
+    expect(lanesFor(ctx({ offered: ["excellence"] }))).not.toContain("excellence");
+    expect(lanesFor(ctx({ summoned: ["excellence"], offered: ["huddle"] }))).not.toContain(
+      "excellence",
+    );
+    expect(lanesFor(ctx({ summoned: ["excellence"], offered: null }))).not.toContain("excellence");
+  });
+
+  it("sends {} for excellence and titles it as the question", () => {
+    expect(
+      laneRequestInput("excellence", ctx({ pickedItemId: "x", summoned: ["excellence"] })),
+    ).toEqual({});
+    expect(laneTitle("excellence", null, NO_TERM)).toBe("How are my services doing?");
+  });
+
+  // The connector-health gate blanks a dashboard's lanes because THEIR answers
+  // come from that connector; a teammate's activity does not.
+  it("survives an unhealthy dashboard connector", () => {
+    const lanes = visibleLanes(
+      ctx({
+        surfaceKind: "home",
+        connectorHealthy: false,
+        summoned: ["huddle"],
+        offered: ["huddle"],
+      }),
+    );
+    expect(lanes.map((l) => l.lane)).toEqual(["huddle"]);
+  });
+
+  it("defaults to nothing summoned", () => {
+    const c = laneContextFrom({
+      shown: { kind: "unrecognised" } as HeaderState,
+      recognition: null,
+      file: null,
+      offered: ["huddle"],
+      term: NO_TERM,
+    });
+    expect(c.summoned).toEqual([]);
+  });
+});
+
+describe("a resource lane", () => {
+  const READY = { kind: "ready", ref: "arn:aws:s3:::legacy" } as const;
+  const REFUSED = { kind: "refused", reason: "bad_chars" } as const;
+
+  it("is hidden until a resource is asked about", () => {
+    expect(lanesFor(ctx({ offered: ["janitor"] }))).not.toContain("janitor");
+  });
+
+  it("fails closed on an unknown roster, and when not offered", () => {
+    expect(lanesFor(ctx({ resource: READY, offered: null }))).not.toContain("janitor");
+    expect(lanesFor(ctx({ resource: READY, offered: ["why"] }))).not.toContain("janitor");
+  });
+
+  it("shows for a ready or a refused ref when offered, on any page", () => {
+    for (const resource of [READY, REFUSED]) {
+      expect(
+        lanesFor(ctx({ surfaceKind: null, pageSubject: false, resource, offered: ["janitor"] })),
+      ).toEqual(["janitor"]);
+    }
+  });
+
+  it("is independent of the term, both ways", () => {
+    const term: TermState = { kind: "ready", term: "canary" };
+    expect(lanesFor(ctx({ term, offered: ["glossary", "janitor"] }))).toEqual(["glossary"]);
+    expect(lanesFor(ctx({ resource: READY, offered: ["glossary", "janitor"] }))).toEqual([
+      "janitor",
+    ]);
+  });
+
+  it("runs only a ready ref, and sends nothing but the ref", () => {
+    expect(laneCanRun("janitor", ctx({ resource: READY }))).toBe(true);
+    expect(laneCanRun("janitor", ctx({ resource: REFUSED }))).toBe(false);
+    expect(
+      laneRequestInput(
+        "janitor",
+        ctx({ resource: READY, pickedItemId: "x", term: { kind: "ready", term: "t" } }),
+      ),
+    ).toEqual({ resourceRef: "arn:aws:s3:::legacy" });
+    expect(laneRequestInput("janitor", ctx({ resource: REFUSED }))).toEqual({});
+  });
+
+  it("is titled with the ref it asks about", () => {
+    expect(laneTitle("janitor", null, NO_TERM, READY)).toBe("Is “arn:aws:s3:::legacy” still used?");
+    expect(laneTitle("janitor", "pr", NO_TERM, REFUSED)).toBe("Is this resource still used?");
+    expect(laneTitle("janitor", null, NO_TERM)).toBe("Is this resource still used?");
+  });
+
+  it("renders the ref's refusal, not the term's", () => {
+    const [lane] = visibleLanes(ctx({ resource: REFUSED, offered: ["janitor"] }));
+    expect(lane).toMatchObject({ lane: "janitor", canRun: false });
+    expect(lane?.refusal).toBe("That isn't a resource id — letters, digits and _ : . - / only.");
+  });
+
+  it("survives an unhealthy dashboard connector", () => {
+    const lanes = visibleLanes(
+      ctx({ surfaceKind: "home", connectorHealthy: false, resource: READY, offered: ["janitor"] }),
+    );
+    expect(lanes.map((l) => l.lane)).toEqual(["janitor"]);
+  });
+
+  it("defaults to no resource", () => {
+    const c = laneContextFrom({
+      shown: { kind: "unrecognised" } as HeaderState,
+      recognition: null,
+      file: null,
+      offered: ["janitor"],
+      term: NO_TERM,
+    });
+    expect(c.resource).toEqual({ kind: "none" });
+  });
+
+  it("turns a raw selection into its resource state", () => {
+    expect(resourceStateFrom(null)).toEqual({ kind: "none" });
+    expect(resourceStateFrom(" i-0abc123 ")).toEqual({ kind: "ready", ref: "i-0abc123" });
+    expect(resourceStateFrom("my bucket")).toEqual({ kind: "refused", reason: "bad_chars" });
+  });
+
+  it("explains a missing resource as the empty refusal", () => {
+    expect(resourceRefusal({ kind: "none" })).toBe("Select a resource id — at least 4 characters.");
+    expect(resourceRefusal({ kind: "refused", reason: "too_long" })).toContain(
+      "longer than any resource id",
+    );
   });
 });

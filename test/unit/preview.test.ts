@@ -9,8 +9,7 @@ import {
   EXCERPT_CHARS,
   SYNTHESIS_NOTICE,
 } from "../../src/shared/preview.ts";
-import type { FetchTarget } from "../../src/shared/types.ts";
-import { SURFACE_KINDS } from "../../src/shared/types.ts";
+import { type FetchTarget, MAX_FULL_PAGE_CHARS, SURFACE_KINDS } from "../../src/shared/types.ts";
 
 const payload: ClipPayload = {
   url: "https://ex.com/p?utm_source=x",
@@ -72,6 +71,50 @@ describe("buildClipPreview", () => {
     const serialised = JSON.stringify(buildClipPreview(contaminated));
     expect(serialised).not.toContain("secret-bearer-token");
     expect(serialised.toLowerCase()).not.toContain("token");
+  });
+});
+
+describe("buildClipPreview — the capture shape", () => {
+  function rows(p: ClipPayload, shape?: "readable" | "full"): Map<string, string> {
+    return new Map(buildClipPreview(p, undefined, shape).fields.map((f) => [f.label, f.value]));
+  }
+
+  test("an article names its shape in the Mode row", () => {
+    expect(rows(payload, "full").get("Mode")).toBe("article (full page)");
+    expect(rows(payload, "readable").get("Mode")).toBe("article (readable)");
+  });
+
+  test("no shape given, or a selection, leaves the Mode row as the bare mode", () => {
+    expect(rows(payload).get("Mode")).toBe("article");
+    expect(rows({ ...payload, mode: "selection" }, "full").get("Mode")).toBe("selection");
+  });
+
+  const capped = `${"x".repeat(MAX_FULL_PAGE_CHARS)}…`;
+
+  test("a capped full-page body says it was cut, directly after Mode", () => {
+    const fields = buildClipPreview({ ...payload, body: capped }, undefined, "full").fields;
+    const labels = fields.map((f) => f.label);
+    expect(labels.indexOf("Cut")).toBe(labels.indexOf("Mode") + 1);
+    expect(fields.find((f) => f.label === "Cut")?.value).toBe(
+      "The page's text was cut at 200,000 characters.",
+    );
+  });
+
+  test("a cap one unit long (a surrogate pair kept whole) still says it was cut", () => {
+    const longCap = `${"x".repeat(MAX_FULL_PAGE_CHARS - 1)}\u{1F600}…`;
+    expect(rows({ ...payload, body: longCap }, "full").has("Cut")).toBe(true);
+  });
+
+  test("no Cut row for an uncapped body of exactly the cap that ends in a literal …", () => {
+    const exact = `${"x".repeat(MAX_FULL_PAGE_CHARS - 1)}…`;
+    expect(exact).toHaveLength(MAX_FULL_PAGE_CHARS);
+    expect(rows({ ...payload, body: exact }, "full").has("Cut")).toBe(false);
+  });
+
+  test("no Cut row for an uncapped body, a readable body, or a short one ending in …", () => {
+    expect(rows(payload, "full").has("Cut")).toBe(false);
+    expect(rows({ ...payload, body: capped }, "readable").has("Cut")).toBe(false);
+    expect(rows({ ...payload, body: "and so on…" }, "full").has("Cut")).toBe(false);
   });
 });
 
@@ -395,5 +438,87 @@ describe("buildClipPreview — the source metadata rows", () => {
       (f) => f.label,
     );
     expect(labels.indexOf("Note")).toBe(labels.indexOf("URL") + 1);
+  });
+});
+
+describe("buildClipPreview — a video transcript", () => {
+  const long = (n: number) => "w".repeat(n);
+  const modeOf = (p: ReturnType<typeof buildClipPreview>) =>
+    p.fields.find((f) => f.label === "Mode")?.value;
+
+  it("says it is the transcript and names the mode", () => {
+    const p = buildClipPreview(payload, undefined, "readable", "youtube");
+    expect(p.notices).toEqual(["This is the video's transcript."]);
+    expect(modeOf(p)).toBe("article (transcript)");
+    expect(p.keepsChars).toBeUndefined();
+  });
+
+  it("adds the cap notice and keepsChars only over 16,384 characters", () => {
+    const at = buildClipPreview({ ...payload, body: long(16_384) }, undefined, "readable", "track");
+    expect(at.notices).toEqual(["This is the video's transcript."]);
+    expect(at.keepsChars).toBeUndefined();
+    const over = buildClipPreview(
+      { ...payload, body: long(16_385) },
+      undefined,
+      "readable",
+      "track",
+    );
+    expect(over.notices).toEqual([
+      "This is the video's transcript.",
+      "Nimbus keeps the first 16,384 characters (about the first 20 minutes).",
+    ]);
+    expect(over.keepsChars).toBe(16_384);
+  });
+
+  it("never shows a Cut row, even for a capped body under shape full", () => {
+    const body = `${long(MAX_FULL_PAGE_CHARS + 1)}…`;
+    const p = buildClipPreview({ ...payload, body }, undefined, "full", "youtube");
+    expect(p.fields.some((f) => f.label === "Cut")).toBe(false);
+    expect(modeOf(p)).toBe("article (transcript)");
+  });
+
+  it("leaves a non-transcript preview exactly as before", () => {
+    const p = buildClipPreview({ ...payload, body: long(20_000) }, undefined, "readable");
+    expect(p.notices).toBeUndefined();
+    expect(p.keepsChars).toBeUndefined();
+    expect("notices" in p).toBe(false);
+    expect("keepsChars" in p).toBe(false);
+  });
+});
+
+describe("buildClipPreview — a hard page's fallback", () => {
+  const modeOf = (p: ReturnType<typeof buildClipPreview>) =>
+    p.fields.find((f) => f.label === "Mode")?.value;
+
+  it("says which part of the page was saved, for main", () => {
+    const p = buildClipPreview(payload, undefined, "readable", undefined, "main");
+    expect(p.notices).toEqual(["No article found on this page. This is the page's main section."]);
+    expect(modeOf(p)).toBe("article (main section)");
+  });
+
+  it("says which part of the page was saved, for page", () => {
+    const p = buildClipPreview(payload, undefined, "readable", undefined, "page");
+    expect(p.notices).toEqual([
+      "No article found on this page. This is all of the page's visible text, menus included.",
+    ]);
+    expect(modeOf(p)).toBe("article (whole page)");
+  });
+
+  it("shows a Cut row for a capped fallback clip even under shape readable", () => {
+    const body = `${"x".repeat(MAX_FULL_PAGE_CHARS)}…`;
+    const p = buildClipPreview({ ...payload, body }, undefined, "readable", undefined, "page");
+    expect(p.fields.some((f) => f.label === "Cut")).toBe(true);
+  });
+
+  it("transcript wording wins when both are given", () => {
+    const p = buildClipPreview(payload, undefined, "readable", "youtube", "main");
+    expect(p.notices).toEqual(["This is the video's transcript."]);
+    expect(modeOf(p)).toBe("article (transcript)");
+  });
+
+  it("adds nothing without a fallback", () => {
+    const p = buildClipPreview(payload, undefined, "readable");
+    expect("notices" in p).toBe(false);
+    expect(modeOf(p)).toBe("article (readable)");
   });
 });

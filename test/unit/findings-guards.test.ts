@@ -1134,6 +1134,63 @@ describe("laneFindingsFrom is idempotent over its own projection", () => {
     ["catchup", validCatchup],
     ["ownership", validOwnership],
     ["oncall", validOncall],
+    [
+      "janitor",
+      {
+        kind: "janitor",
+        agentVersion: 1,
+        generatedAt: 1,
+        latencyMs: 1,
+        gaps: [],
+        query: { resourceRef: "i-0abc123", idleDays: 14 },
+        idle: false,
+        proposalSuppressed: false,
+        cleanupAction: null,
+        peersClear: 1,
+        peersTouched: [{ peerId: "p", who: "Ada", lastSeenDaysAgo: 2 }],
+      },
+    ],
+    [
+      "huddle",
+      {
+        kind: "huddle",
+        agentVersion: 1,
+        generatedAt: 1,
+        latencyMs: 1,
+        gaps: [],
+        query: { sinceMs: 86_400_000 },
+        contributions: [
+          {
+            peerId: "peer-1",
+            who: "Ada",
+            prs: [{ title: "t", snippet: "s", service: "github", modifiedAt: 1 }],
+            tickets: [],
+            incidents: [],
+          },
+        ],
+      },
+    ],
+    [
+      "excellence",
+      {
+        kind: "excellence",
+        agentVersion: 1,
+        generatedAt: 1,
+        latencyMs: 1,
+        gaps: [],
+        query: { service: null, team: null, windowDays: 30 },
+        services: [
+          { id: "pay", declared: true, owners: [{ value: "team-a", source: "backstage" }] },
+        ],
+        change: { ok: true, value: { rows: [{ id: "pay", kind: "quiet" }], top: [] } },
+        dora: { ok: false, reason: "no DORA data" },
+        flags: { ok: false, reason: "no flag provider" },
+        incidents: {
+          ok: true,
+          value: [{ id: "pay", kind: "count", open: 0, capped: false, unknown: 0, unsynced: [] }],
+        },
+      },
+    ],
   ];
 
   test.each(IDEMPOTENCE_CASES)("%s round-trips through its own projection", (lane, wire) => {

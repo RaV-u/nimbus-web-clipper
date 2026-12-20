@@ -26,6 +26,8 @@ export interface ChromeHarness {
   readonly alarmsClear: ReturnType<typeof vi.fn>;
   readonly tabsQuery: ReturnType<typeof vi.fn>;
   readonly tabsGet: ReturnType<typeof vi.fn>;
+  /** `chrome.tabs.create` — what `openExtensionPage` opens. Resolves `{ id: 999 }`. */
+  readonly tabsCreate: ReturnType<typeof vi.fn>;
   readonly tabsUpdatedListeners: Array<
     (tabId: number, changeInfo: { url?: string | undefined }, tab: { active?: boolean }) => void
   >;
@@ -50,11 +52,14 @@ export interface ChromeHarness {
   readonly grantedOrigins: Set<string>;
   /** Fire a runtime message through the first listener; resolves its response. */
   emitMessage(message: unknown): Promise<unknown>;
-  /** Same as `emitMessage`, but with a sender of `{ tab: { id: tabId } }` — the
-   *  shape a message sent FROM a content script (e.g. the injected cue) carries.
-   *  `emitMessage` itself delegates here with `tabId: undefined`, exercising the
-   *  no-tab sender a popup/options message carries. */
+  /** Same as `emitMessage`, but with a sender of `{ tab: { id: tabId }, url }`
+   *  where `url` is a WEB page's — the shape a message sent FROM a content script
+   *  (e.g. the injected cue) carries. `emitMessage` is the other case: no tab,
+   *  and the extension's own URL, as a popup message carries. */
   emitMessageFromTab(message: unknown, tabId: number): Promise<unknown>;
+  /** An extension page that sits in a TAB — Options (`open_in_tab: true`), the
+   *  brief page: a sender with both a tab id and the extension's own URL. */
+  emitMessageFromExtensionTab(message: unknown, tabId: number): Promise<unknown>;
   /** Fire `chrome.permissions.onAdded` — a grant made in ANOTHER surface, which
    *  `permissionsRequest` deliberately does not raise. */
   emitPermissionsAdded(): void;
@@ -132,6 +137,7 @@ export function installChromeMock(): ChromeHarness {
     ],
   );
   const tabsGet = vi.fn(async (_id: number) => ({ url: "https://github.com/acme/web/pull/482" }));
+  const tabsCreate = vi.fn(async (_props: { url?: string }) => ({ id: 999 }));
   const tabsUpdatedListeners: ChromeHarness["tabsUpdatedListeners"] = [];
   const tabsRemovedListeners: ChromeHarness["tabsRemovedListeners"] = [];
   const storageGet = vi.fn(
@@ -184,6 +190,7 @@ export function installChromeMock(): ChromeHarness {
 
   const fakeChrome = {
     runtime: {
+      getURL: (path: string): string => `chrome-extension://mock/${path}`,
       sendMessage,
       onMessage: {
         addListener: (cb: MessageListener): void => {
@@ -220,6 +227,7 @@ export function installChromeMock(): ChromeHarness {
     scripting: { executeScript },
     tabs: {
       query: tabsQuery,
+      create: tabsCreate,
       get: tabsGet,
       onUpdated: {
         addListener: (
@@ -262,11 +270,22 @@ export function installChromeMock(): ChromeHarness {
 
   (globalThis as unknown as { chrome: unknown }).chrome = fakeChrome;
 
-  function emitMessageWithSender(message: unknown, tabId: number | undefined): Promise<unknown> {
+  /** The extension's own page URL, read from the LIVE `chrome.runtime.getURL`, so
+   *  a test that swaps `getURL` still sends from what the seam treats as ours. */
+  function extensionPageUrl(page: string): string {
+    const live = (globalThis as unknown as { chrome: typeof fakeChrome }).chrome;
+    return live.runtime.getURL(page);
+  }
+
+  function emitMessageWithSender(
+    message: unknown,
+    tabId: number | undefined,
+    url: string,
+  ): Promise<unknown> {
     if (messageListeners.length === 0) {
       throw new Error("no runtime.onMessage listener registered");
     }
-    const sender = tabId === undefined ? {} : { tab: { id: tabId } };
+    const sender = tabId === undefined ? { url } : { tab: { id: tabId }, url };
     return new Promise<unknown>((resolve) => {
       // Real Chrome invokes every registered onMessage listener; whichever one
       // returns `true` first owns the async response (subsequent sendResponse
@@ -292,11 +311,15 @@ export function installChromeMock(): ChromeHarness {
   }
 
   function emitMessage(message: unknown): Promise<unknown> {
-    return emitMessageWithSender(message, undefined);
+    return emitMessageWithSender(message, undefined, extensionPageUrl("popup.html"));
   }
 
   function emitMessageFromTab(message: unknown, tabId: number): Promise<unknown> {
-    return emitMessageWithSender(message, tabId);
+    return emitMessageWithSender(message, tabId, "https://ex.com/page");
+  }
+
+  function emitMessageFromExtensionTab(message: unknown, tabId: number): Promise<unknown> {
+    return emitMessageWithSender(message, tabId, extensionPageUrl("options.html"));
   }
 
   function emitPermissionsAdded(): void {
@@ -372,6 +395,7 @@ export function installChromeMock(): ChromeHarness {
     alarmsClear,
     tabsQuery,
     tabsGet,
+    tabsCreate,
     tabsUpdatedListeners,
     tabsRemovedListeners,
     storageGet,
@@ -395,6 +419,7 @@ export function installChromeMock(): ChromeHarness {
     grantedOrigins,
     emitMessage,
     emitMessageFromTab,
+    emitMessageFromExtensionTab,
     emitPermissionsAdded,
     holdNextResolve,
     takeResolveGate,

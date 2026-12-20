@@ -1,12 +1,21 @@
 import { getAmbientHosts, setAmbientHost } from "../background/ambient-prefs.ts";
+import {
+  isIncidentsHintDismissed,
+  setIncidentsHintDismissed,
+} from "../background/incidents-hint-pref.ts";
 import { isIndexSearchEnabled, setIndexSearchEnabled } from "../background/index-pref.ts";
 import { getOrigins, setOrigins } from "../background/origin-store.ts";
+import {
+  isPrereviewHintDismissed,
+  setPrereviewHintDismissed,
+} from "../background/prereview-pref.ts";
 import { isPreviewEnabled, setPreviewEnabled } from "../background/preview-pref.ts";
 import { getAllCommands } from "../browser/commands.ts";
 import { hasOrigin, removeOrigin, requestOrigin } from "../browser/permissions.ts";
 import { isFirefoxRuntime, sendMessage } from "../browser/runtime.ts";
 import { openExtensionPage } from "../browser/tabs.ts";
 import { isBriefLogEntry } from "../shared/brief-log.ts";
+import { countActions } from "../shared/egress.ts";
 import {
   type BindingCheckStatus,
   type DiscoverResponse,
@@ -16,6 +25,7 @@ import {
   isServiceBindingsCheckResponse,
   isServiceBindingsListResponse,
   isServiceBindResponse,
+  isTagHistoryClearResponse,
   type PairResponse,
 } from "../shared/messages.ts";
 import {
@@ -115,12 +125,13 @@ async function refreshLedgerSummary(): Promise<void> {
     return;
   }
   if (res !== undefined && isEgressWindowSuccess(res)) {
-    const { ours, others, unattributable } = res.partition;
+    const { ours } = res.partition;
     renderLedgerSummary(host, {
       state: "loaded",
-      // Actions, not rows: the partition has already had outcome markers split
-      // out of it, so this counts what the gateway DID rather than what it wrote.
-      actionsShown: ours.length + others.length + unattributable.length,
+      // Actions, not rows: outcome markers were split out upstream of here, and
+      // `countActions` drops the other bookkeeping markers (boot, prune,
+      // degraded), so this counts what the gateway DID rather than what it wrote.
+      actionsShown: countActions(res.partition),
       oursCount: ours.length,
       rowsTruncated: res.rowsTruncated,
     });
@@ -757,6 +768,23 @@ async function onClearBriefLog(): Promise<void> {
   await refreshBriefLog();
 }
 
+async function onForgetTags(): Promise<void> {
+  const status = document.getElementById("forget-tags-status");
+  if (status !== null) {
+    status.textContent = "";
+  }
+  let cleared = false;
+  try {
+    const res: unknown = await sendMessage({ kind: "tag-history-clear" });
+    cleared = isTagHistoryClearResponse(res) && res.ok;
+  } catch {
+    /* reported through the status line below */
+  }
+  if (status !== null) {
+    status.textContent = cleared ? "Tag history cleared." : "Couldn't clear the tag history.";
+  }
+}
+
 function previewToggle(): HTMLInputElement | null {
   const el = document.getElementById("preview-toggle");
   return el instanceof HTMLInputElement ? el : null;
@@ -818,6 +846,74 @@ function onIndexChange(): Promise<void> {
   return toggle === null ? Promise.resolve() : setIndexSearchEnabled(toggle.checked);
 }
 
+function prereviewHintToggle(): HTMLInputElement | null {
+  const el = document.getElementById("prereview-hint-toggle");
+  return el instanceof HTMLInputElement ? el : null;
+}
+
+/**
+ * The checkbox is the inverse of the stored flag: checked = the grant hint is
+ * shown = not dismissed. Like `refreshPreviewToggle` (and unlike
+ * `refreshIndexToggle`), a failed read leaves it checked, matching
+ * `isPrereviewHintDismissed`'s own fail-safe: an unreadable preference shows the
+ * hint. The try/catch is required for the same unhandled-rejection reason.
+ */
+async function refreshPrereviewHintToggle(): Promise<void> {
+  const toggle = prereviewHintToggle();
+  if (toggle === null) {
+    return;
+  }
+  try {
+    toggle.checked = !(await isPrereviewHintDismissed());
+  } catch {
+    toggle.checked = true;
+  }
+}
+
+/** A rejected write must not leave the box showing a state storage does not hold. */
+async function onPrereviewHintChange(): Promise<void> {
+  const toggle = prereviewHintToggle();
+  if (toggle === null) {
+    return;
+  }
+  try {
+    await setPrereviewHintDismissed(!toggle.checked);
+  } catch {
+    await refreshPrereviewHintToggle();
+  }
+}
+
+function incidentsHintToggle(): HTMLInputElement | null {
+  const el = document.getElementById("incidents-hint-toggle");
+  return el instanceof HTMLInputElement ? el : null;
+}
+
+/** Same inverse mapping and fail-safe as the pre-review toggle: unreadable = shown. */
+async function refreshIncidentsHintToggle(): Promise<void> {
+  const toggle = incidentsHintToggle();
+  if (toggle === null) {
+    return;
+  }
+  try {
+    toggle.checked = !(await isIncidentsHintDismissed());
+  } catch {
+    toggle.checked = true;
+  }
+}
+
+/** A rejected write must not leave the box showing a state storage does not hold. */
+async function onIncidentsHintChange(): Promise<void> {
+  const toggle = incidentsHintToggle();
+  if (toggle === null) {
+    return;
+  }
+  try {
+    await setIncidentsHintDismissed(!toggle.checked);
+  } catch {
+    await refreshIncidentsHintToggle();
+  }
+}
+
 function onAmbientChange(event: Event): Promise<void> {
   const target = event.target;
   if (!(target instanceof HTMLInputElement) || target.dataset["action"] !== "ambient") {
@@ -852,6 +948,12 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("index-toggle")?.addEventListener("change", () => {
     void onIndexChange();
   });
+  document.getElementById("prereview-hint-toggle")?.addEventListener("change", () => {
+    void onPrereviewHintChange();
+  });
+  document.getElementById("incidents-hint-toggle")?.addEventListener("change", () => {
+    void onIncidentsHintChange();
+  });
   // Opens in a tab of its own — a brief run outlives this page too, and the
   // composer needs the room. Click-driven, deliberately not a `commands` entry.
   document.getElementById("open-brief")?.addEventListener("click", () => {
@@ -861,6 +963,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (event.target instanceof HTMLButtonElement && event.target.id === "clear-brief-log") {
       void onClearBriefLog();
     }
+  });
+  document.getElementById("forget-tags")?.addEventListener("click", () => {
+    void onForgetTags();
   });
   void refreshConnection();
   void refreshLedgerSummary();
@@ -877,5 +982,7 @@ document.addEventListener("DOMContentLoaded", () => {
   void refreshShortcuts();
   void refreshPreviewToggle();
   void refreshIndexToggle();
+  void refreshPrereviewHintToggle();
+  void refreshIncidentsHintToggle();
   void refreshBriefLog();
 });

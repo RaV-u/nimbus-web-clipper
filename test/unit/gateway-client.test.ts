@@ -16,6 +16,7 @@ import {
 } from "../../src/background/gateway-client.ts";
 import type { ClipPayload } from "../../src/shared/clip.ts";
 import type { RelatedQuery } from "../../src/shared/related.ts";
+import { MAX_BRANCH_LEN } from "../../src/shared/services.ts";
 
 const ORIGIN = "http://127.0.0.1:8765";
 function jsonRes(status: number, body: unknown): Response {
@@ -181,6 +182,16 @@ describe("postClip", () => {
         await postClip(ORIGIN, "t", payload, async () => jsonRes(status, { error: "boom" })),
       ).toEqual({ ok: false, reason: "server_error" });
     }
+  });
+
+  // A null-body status (204/205/304) must still reach the status ladder as
+  // `server_error`, not get swallowed as `unreachable` by bufferBody throwing
+  // on `new Response(text, { status: 204 })` — the Response constructor
+  // refuses a body on these statuses even when that body is "".
+  test("204 → server_error, not unreachable (bufferBody must not throw)", async () => {
+    expect(
+      await postClip(ORIGIN, "t", payload, async () => new Response(null, { status: 204 })),
+    ).toEqual({ ok: false, reason: "server_error" });
   });
 });
 
@@ -481,6 +492,47 @@ describe("resolveItem", () => {
           modifiedAt: 1_700_000_000_000,
         },
       },
+    });
+  });
+
+  // `item.branch` (gateway v10.13.0+) is the page's own branch — what the deploy
+  // verdict sends as `target_ref`. Optional on the wire, so a bad one is dropped,
+  // never a reason to refuse the whole resolve answer.
+  describe("item.branch", () => {
+    const resolveWith = async (branch: unknown) => {
+      const doFetch = async () =>
+        jsonRes(200, {
+          found: true,
+          matchKind: "exact",
+          item: { id: "i", service: "s", type: "t", title: "T", url: null, modified_at: 1, branch },
+        });
+      return await resolveItem("http://127.0.0.1:8765", "t", "https://x.test/", doFetch);
+    };
+
+    test("a branch is kept", async () => {
+      const r = await resolveWith("feat/x");
+      expect(r.ok && r.outcome.kind === "found" && r.outcome.item.branch).toBe("feat/x");
+    });
+
+    test("a branch of exactly MAX_BRANCH_LEN is kept", async () => {
+      const r = await resolveWith("b".repeat(MAX_BRANCH_LEN));
+      expect(r.ok && r.outcome.kind === "found" && r.outcome.item.branch).toBe(
+        "b".repeat(MAX_BRANCH_LEN),
+      );
+    });
+
+    test.each([
+      ["an empty string", ""],
+      ["an over-long string", "b".repeat(MAX_BRANCH_LEN + 1)],
+      ["a number", 5],
+      ["null", null],
+    ])("%s is dropped and the item still parses", async (_label, branch) => {
+      const r = await resolveWith(branch);
+      expect(r.ok && r.outcome.kind === "found").toBe(true);
+      if (r.ok && r.outcome.kind === "found") {
+        expect(r.outcome.item).not.toHaveProperty("branch");
+        expect(r.outcome.item.id).toBe("i");
+      }
     });
   });
 
@@ -1391,5 +1443,38 @@ describe("getConnectors", () => {
   it("returns null on a body the guard rejects", async () => {
     const doFetch = async () => new Response(JSON.stringify({ nope: true }), { status: 200 });
     expect(await getConnectors("http://127.0.0.1:7777", doFetch)).toBeNull();
+  });
+
+  // "every failure is the same failure" (see getConnectors' doc comment) must
+  // include a gateway that answers 200 and then hangs its body: that is a
+  // timeout like any other, not a promise the dashboard branch waits on forever.
+  it("reaches its null fallback when the body hangs past CONNECTORS_TIMEOUT_MS, not just on headers timing out", async () => {
+    vi.useFakeTimers();
+    try {
+      const doFetch = (_url: string, init?: RequestInit): Promise<Response> =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"data":'));
+                init?.signal?.addEventListener("abort", () => {
+                  controller.error(new DOMException("aborted", "AbortError"));
+                });
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      let outcome: unknown = "pending";
+      void getConnectors("http://127.0.0.1:7777", doFetch).then((v) => {
+        outcome = v;
+      });
+      // CONNECTORS_TIMEOUT_MS is 2_000; well past it, the body read must have
+      // been cut off and resolved to the documented null fallback.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(outcome).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

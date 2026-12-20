@@ -13,10 +13,13 @@ import { isIndexSearchEnabled, setIndexSearchEnabled } from "../background/index
 import { onPermissionsAdded } from "../browser/permissions.ts";
 import { addBroadcastListener, sendMessage } from "../browser/runtime.ts";
 import type { CandidateTab } from "../browser/tabs.ts";
+import { BRIEF_CAPS } from "../shared/brief.ts";
+import { isObject } from "../shared/is-object.ts";
 import type { BriefPick, PassageClearRequest, PassageDropRequest } from "../shared/messages.ts";
 import { groupKey, type PassageGroup } from "../shared/passage.ts";
 import { type BriefPreviewSource, buildBriefPreview } from "../shared/preview.ts";
 import { renderPreview } from "../shared/preview-view.ts";
+import { parseAskTab } from "./ask-param.ts";
 import {
   applyPickLimit,
   type ComposerRow,
@@ -53,6 +56,30 @@ let useIndex = false;
 let customQuestion = "";
 
 /**
+ * The tab the palette's "Ask about this page" was chosen on (`?tab=`), until the
+ * first tab list is in. Applied ONCE: a later reload (focus, a permission grant)
+ * never re-ticks a page the user has since unticked.
+ */
+let askTab: number | null = null;
+/**
+ * Whether the custom-question box is open. Kept here, not only in the DOM,
+ * because every tab-list reload redraws the composer — an "Ask about this page"
+ * box that collapsed when the user switched back to this tab would break the
+ * feature's one promise. Synced from the <details> toggle, so a box the user
+ * closes stays closed.
+ */
+let customOpen = false;
+/** Focus the question box after the next paint — the paint that applies the ask. */
+let focusCustom = false;
+/** Shown until the user changes a pick; see `ASK_TAB_GONE`. */
+let notice: string | undefined;
+
+const ASK_TAB_FULL = `You already have the most sources a brief takes (${BRIEF_CAPS.maxSources}). Untick one to add the page you asked about.`;
+
+const ASK_TAB_GONE =
+  "The page you asked about can't be read any more — it navigated or closed. Pick a tab below, or ask again from the page.";
+
+/**
  * The last `done` state, retained so a later save failure can be shown WITHOUT
  * discarding the brief the user is reading. `save-failed` carries no report —
  * the worker may no longer hold one — so merging it here is what keeps the
@@ -84,6 +111,49 @@ function show(state: BriefState): void {
 /** The rows the composer is showing, in its order. */
 function rows(): readonly ComposerRow[] {
   return composerRows({ named, passages, wholePage });
+}
+
+/**
+ * Pick the row that covers the asked-about tab — whole page, because the user
+ * asked about the page, not about passages they once collected from it.
+ *
+ * Not `tab:<id>` directly: the composer shows one row per page (two tabs on one
+ * URL share the first one's row), and a page with collected passages renders as
+ * a passages row unless it is in `wholePage`. A pick id no row carries would be
+ * swept by `paint()` before the user ever saw it.
+ */
+function applyAskTab(): void {
+  // A failed enumeration says nothing about the page: it is not consumed, and
+  // the next good list applies it, rather than blaming the page for our failure.
+  if (askTab === null || enumerationFailed) {
+    return;
+  }
+  const id = askTab;
+  askTab = null;
+  const tab = named.find((t) => t.id === id);
+  if (tab === undefined) {
+    notice = ASK_TAB_GONE;
+    return;
+  }
+  // The cap is the user's own picks' to fill: the ask never displaces one, and
+  // never lands on top of a full selection. Reachable when the ask waited out a
+  // failed tab list while the user picked collected passages.
+  if (selected.size >= BRIEF_CAPS.maxSources) {
+    notice = ASK_TAB_FULL;
+    return;
+  }
+  const key = groupKey(tab.url);
+  wholePage.add(key);
+  // The row for a URL is keyed by the FIRST named tab on it (`composerRows`
+  // dedupes by group key), and with the key in `wholePage` it is a tab row.
+  for (const t of named) {
+    if (groupKey(t.url) === key) {
+      selected.add(pickId({ kind: "tab", tab: t, group: null }));
+      break;
+    }
+  }
+  customOpen = true;
+  focusCustom = true;
 }
 
 /**
@@ -157,6 +227,7 @@ function paint(): void {
       selected.delete(id);
     }
   }
+  const hadFocus = document.activeElement?.id === "custom-question";
   renderComposer(root("composer"), {
     named,
     hiddenCount,
@@ -167,7 +238,15 @@ function paint(): void {
     customQuestion,
     enumerationFailed,
     useIndex,
+    openCustom: customOpen,
+    ...(notice === undefined ? {} : { notice }),
   });
+  // The redraw replaced the textarea; hand focus to the new one if the old one
+  // had it, or if this is the paint that applied the ask.
+  if (focusCustom || hadFocus) {
+    focusCustom = false;
+    document.getElementById("custom-question")?.focus();
+  }
   showPreview();
 }
 
@@ -202,6 +281,7 @@ async function loadTabs(): Promise<void> {
   hiddenCount = data.hiddenCount ?? 0;
   questions = data.questions ?? [];
   enumerationFailed = data.enumerationFailed === true;
+  applyAskTab();
   paint();
 }
 
@@ -293,6 +373,10 @@ root("composer").addEventListener("click", (ev) => {
     } else {
       selected.delete(target.value);
     }
+    // A pick change answers the notice; the tick does not repaint, so the
+    // element goes as well as the state.
+    notice = undefined;
+    root("composer").querySelector(".brief__notice")?.remove();
     // The counter is the only thing a tick changes, so it is updated in place
     // rather than by redrawing — a redraw would recreate the custom-question box
     // and lose what the user is typing in it.
@@ -311,6 +395,20 @@ root("composer").addEventListener("click", (ev) => {
     onButtonClick(target);
   }
 });
+
+// `toggle` does not bubble, so the composer listens in the capture phase. A
+// render that opens the box programmatically fires it too, which keeps the
+// state in step either way.
+root("composer").addEventListener(
+  "toggle",
+  (ev) => {
+    const target = ev.target;
+    if (target instanceof HTMLDetailsElement && target.classList.contains("brief__custom")) {
+      customOpen = target.open;
+    }
+  },
+  true,
+);
 
 root("composer").addEventListener("input", (ev) => {
   const target = ev.target;
@@ -363,13 +461,14 @@ root("state").addEventListener("click", (ev) => {
     });
 });
 
+// A broadcast carries a `state`. A message with the same kind and no state is
+// another surface's poll REQUEST — a content script's `sendMessage` reaches
+// every extension page, not only the worker, so the panel's `brief-state { id }`
+// (Phase 1.1) lands here too. It is not addressed to this page and must not
+// repaint it.
 addBroadcastListener((msg: unknown) => {
-  if (
-    typeof msg === "object" &&
-    msg !== null &&
-    (msg as { kind?: string }).kind === "brief-state"
-  ) {
-    show((msg as { state: BriefState }).state);
+  if (isObject(msg) && msg["kind"] === "brief-state" && isObject(msg["state"])) {
+    show(msg["state"] as BriefState);
   }
 });
 
@@ -383,6 +482,7 @@ window.addEventListener("focus", () => {
 });
 
 async function start(): Promise<void> {
+  askTab = parseAskTab(window.location.search);
   try {
     useIndex = await isIndexSearchEnabled();
   } catch {

@@ -11,8 +11,10 @@
 // thing that survives a re-evaluation is the host's `__nimbusClose` expando.
 import { sendMessage } from "../browser/runtime.ts";
 import { headerFrom, laneInputsFrom, withPick } from "../panel/header-state.ts";
-import { laneContextFrom, termStateFrom } from "../panel/lane-input.ts";
+import { laneContextFrom, resourceStateFrom, termStateFrom } from "../panel/lane-input.ts";
+import type { ExtensionRequest } from "../shared/messages.ts";
 import {
+  PALETTE_HOST_ID,
   PANEL_HOST_ID,
   PANEL_STATE_HOOK,
   type PaletteInit,
@@ -20,7 +22,7 @@ import {
   samePage,
 } from "../shared/panel-host.ts";
 import { sameItem } from "../shared/recognise/index.ts";
-import type { Recognition } from "../shared/types.ts";
+import { AGENT_LANES, LANE_RULES, type Recognition } from "../shared/types.ts";
 import { PALETTE_CSS } from "./palette-css.ts";
 import {
   enterAction,
@@ -34,7 +36,7 @@ import {
   reducePalette,
 } from "./palette-view.ts";
 
-const HOST_ID = "nimbus-palette-host";
+const HOST_ID = PALETTE_HOST_ID;
 const LISTBOX_ID = "nimbus-palette-list";
 /** Same cadence as the panel's and the cue's: an SPA navigation fires no load
  *  event, and a palette offering lanes for the page you just left is wrong. */
@@ -45,7 +47,7 @@ interface PaletteHost extends HTMLElement {
 }
 
 /**
- * How the palette closed, which decides what it gives back to the page (§4.3):
+ * How the palette closed, which decides what it gives back to the page (`docs/architecture.md` § The command palette, "The overlay"):
  *
  * - `dismiss` — Esc, Tab, the toggle, a URL change, focus going nowhere: restore
  *   the selection and refocus the element that had focus at mount.
@@ -66,6 +68,9 @@ function closeHowFor(action: PaletteAction): CloseHow {
   if (action.kind === "intent") {
     return "intent";
   }
+  if (action.kind === "ask-page") {
+    return "dismiss";
+  }
   return action.mode === "article" ? "clip-page" : "clip-selection";
 }
 
@@ -75,7 +80,7 @@ interface SavedSelection {
 }
 
 /** Taken before the input is focused, because focusing it collapses the page
- *  selection that Clip selection and a freshly mounted panel both read (§4.5). */
+ *  selection that Clip selection and a freshly mounted panel both read (architecture.md, "The overlay"). */
 function saveSelection(): SavedSelection {
   const sel = window.getSelection();
   if (sel === null) {
@@ -113,13 +118,13 @@ function refocus(el: Element | null): void {
 interface OpenPanel {
   /** A panel is mounted (ours: only our own host carries the state hook). */
   readonly present: boolean;
-  /** Its pick, only when it is pinned to THIS item (§5.2). */
+  /** Its pick, only when it is pinned to THIS item (architecture.md, "Reading an open panel"). */
   readonly chosenId: string | null;
 }
 
 /**
  * Is the open panel about the item this palette opened on? The panel's own
- * stale-pin rule (§6.2, `applyIntent` in panel-in-page.ts), so the palette's
+ * stale-pin rule (`applyIntent` in panel-in-page.ts; architecture.md, "The intent hook"), so the palette's
  * lanes match what the panel would run: the same URL with the fragment
  * dropped, or failing that the same recognised item — a PR's Files changed tab
  * is a different URL and the same PR. A panel whose resolve has not landed
@@ -135,10 +140,11 @@ function panelOnThisItem(state: PanelHostState, recognition: Recognition): boole
 /** Read once at mount: it decides placement and the pick folded into the header.
  *  Anything that opens or closes the panel later moves focus, which closes us. */
 function readOpenPanel(recognition: Recognition): OpenPanel {
-  const host = document.getElementById(PANEL_HOST_ID) as
-    | (HTMLElement & { [PANEL_STATE_HOOK]?: unknown })
-    | null;
-  const hook = host?.[PANEL_STATE_HOOK];
+  // Every match, not getElementById's first: a decoy the page planted under the
+  // id ahead of the real panel must not hide it.
+  const hook = [...document.querySelectorAll(`#${PANEL_HOST_ID}`)]
+    .map((host) => (host as HTMLElement & { [PANEL_STATE_HOOK]?: unknown })[PANEL_STATE_HOOK])
+    .find((h) => typeof h === "function");
   if (typeof hook !== "function") {
     return { present: false, chosenId: null };
   }
@@ -148,6 +154,13 @@ function readOpenPanel(recognition: Recognition): OpenPanel {
     chosenId: panelOnThisItem(state, recognition) ? state.chosenId : null,
   };
 }
+
+/**
+ * Every summoned-input lane: the palette is where the user summons one, so it
+ * offers each on every page — whenever the roster names it (`lanesFor` fails
+ * closed on the rest).
+ */
+const SUMMONABLE = AGENT_LANES.filter((lane) => LANE_RULES[lane].input === "summoned");
 
 /** The resolve answer → the same header and lane context the panel derives
  *  (panel-in-page.ts `loadHeader`), with the open panel's pick folded in. An
@@ -166,6 +179,10 @@ function resolvedFrom(
     file: inputs?.file ?? null,
     offered: inputs?.offered ?? null,
     term: termStateFrom(selectionText === "" ? null : selectionText),
+    summoned: SUMMONABLE,
+    // The palette is a gesture surface: a selection here may be what the user wants
+    // to ask "still used?" about. The row only offers; nothing is sent until chosen.
+    resource: resourceStateFrom(selectionText.trim() === "" ? null : selectionText),
   });
   return { kind: "done", ctx, header };
 }
@@ -262,11 +279,20 @@ function buildDom(besidePanel: boolean): PaletteDom {
 /** The send for a chosen row. Fire-and-forget: a rejection has nowhere to be
  *  reported (noConsole, and this is someone else's page). */
 function send(action: PaletteAction): void {
-  const req =
-    action.kind === "intent"
-      ? ({ kind: "palette-intent", intent: action.intent } as const)
-      : ({ kind: "quick-clip", mode: action.mode } as const);
-  sendMessage(req).catch(() => undefined);
+  sendMessage(requestFor(action)).catch(() => undefined);
+}
+
+/** The one message each row kind sends. No tab id in any of them: the worker
+ *  takes the tab from the sender, so a hostile page cannot name another. */
+function requestFor(action: PaletteAction): ExtensionRequest {
+  switch (action.kind) {
+    case "intent":
+      return { kind: "palette-intent", intent: action.intent };
+    case "quick-clip":
+      return { kind: "quick-clip", mode: action.mode };
+    case "ask-page":
+      return { kind: "ask-page" };
+  }
 }
 
 /** Everything one mounted palette owns. */
@@ -370,6 +396,20 @@ function wire(p: Palette): void {
       }
     },
     { signal },
+  );
+  // A real press anywhere outside the palette is the user choosing a place on
+  // the page. Closed as `leave` HERE, before the browser moves the caret: a
+  // click on plain text focuses nothing, so its focusout carries a null
+  // relatedTarget and would read as `dismiss` — restoring the old selection
+  // over the click, or under the start of a new drag.
+  window.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (event.isTrusted && !event.composedPath().includes(p.dom.host)) {
+        p.close("leave");
+      }
+    },
+    { signal, capture: true },
   );
   p.dom.list.addEventListener("click", (event) => onRowClick(p, event), { signal });
   dialog.addEventListener("focusout", (event) => onFocusOut(p, event), { signal });

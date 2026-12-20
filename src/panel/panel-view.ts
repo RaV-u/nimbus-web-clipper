@@ -12,6 +12,7 @@ import { productCorpus, productName } from "../shared/recognise/registry.ts";
 import { safeHttpUrl } from "../shared/safe-url.ts";
 import { scopeCommand } from "../shared/scope-command.ts";
 import type {
+  AgentLane,
   FetchTarget,
   LaneState,
   Product,
@@ -23,9 +24,12 @@ import type {
 } from "../shared/types.ts";
 import { renderCatchupFindings } from "./findings/catchup-view.ts";
 import { renderDecisionsFindings } from "./findings/decisions-view.ts";
+import { renderExcellenceFindings } from "./findings/excellence-view.ts";
 import { renderExpertFindings } from "./findings/expert-view.ts";
 import { renderGlossaryFindings } from "./findings/glossary-view.ts";
+import { renderHuddleFindings } from "./findings/huddle-view.ts";
 import { renderImpactFindings } from "./findings/impact-view.ts";
+import { renderJanitorFindings } from "./findings/janitor-view.ts";
 import { renderOncallFindings } from "./findings/oncall-view.ts";
 import { renderOwnershipFindings } from "./findings/ownership-view.ts";
 import { renderGaps, renderProvenance } from "./findings/shared-view.ts";
@@ -275,6 +279,13 @@ export interface PanelState {
    * `renderShell` a fifth positional argument.
    */
   readonly navAway?: { readonly pinnedRef: string | null; readonly onReread: () => void };
+  /**
+   * One line the panel owes the user about a gesture it could not carry out —
+   * today, "still used?" asked of a gateway that cannot answer it here. Rendered
+   * between the header and the lanes, as text, with `role="status"`, and
+   * focusable from script so the panel can move focus onto it.
+   */
+  readonly notice?: string;
   /**
    * The pending "about to fetch" confirm target — set the moment the Fetch
    * button (or a rate-limited Try again) is clicked, cleared on Send or
@@ -953,17 +964,21 @@ export function renderCapturePreview(
  *
  * `itemUrls` is threaded through to `expert` and `catchup` ONLY — the two
  * lanes `itemIdsOf` (item-urls.ts) resolves ids for, and the only two whose
- * renderer accepts the map. The other six keep the 3-argument signature:
- * `why`, `glossary`, `decisions` and `oncall` already carry a URL on the wire,
- * and `impact`/`ownership` have no item id to link at all (see item-urls.ts's
- * own comment) — so there is nothing for a map to add there, and no reason to
- * widen six signatures that gain no new behaviour.
+ * renderer accepts the map. None of the other nine takes it: `why`,
+ * `glossary`, `decisions` and `oncall` already carry a URL on the wire, and
+ * `impact`/`ownership`/`huddle`/`excellence`/`janitor` have no item id to link at all (see
+ * item-urls.ts's own comment) — so there is nothing for a map to add there, and
+ * no reason to widen signatures that gain no new behaviour. `hasGaps` is
+ * threaded to `huddle` and `janitor` ONLY, for the same reason: they are the two
+ * fan-out answers whose empty result means something different when a gap says
+ * who was not asked. (`janitor` takes no `nowMs`: nothing in it is a timestamp.)
  */
 function renderFindings(
   doc: Document,
   findings: LaneFindings,
   nowMs: number,
   itemUrls: ItemUrlMap | undefined,
+  hasGaps: boolean,
 ): HTMLElement {
   switch (findings.kind) {
     case "why":
@@ -982,8 +997,18 @@ function renderFindings(
       return renderOwnershipFindings(doc, findings, nowMs);
     case "oncall":
       return renderOncallFindings(doc, findings, nowMs);
+    case "huddle":
+      return renderHuddleFindings(doc, findings, nowMs, hasGaps);
+    case "excellence":
+      return renderExcellenceFindings(doc, findings, nowMs);
+    case "janitor":
+      return renderJanitorFindings(doc, findings, hasGaps);
   }
 }
+
+/** What a janitor lane says when its typed answer could not be read. */
+const JANITOR_UNREADABLE =
+  "Nimbus answered in a form this panel can't show — run nimbus janitor on your gateway to read it.";
 
 /**
  * Renders the `done` lane body — the structured `findings` view when we have
@@ -996,13 +1021,21 @@ function renderDoneLaneBody(
   box: HTMLElement,
   state: Extract<LaneState, { kind: "done" }>,
   nowMs: number,
+  lane: AgentLane | undefined,
 ): void {
   // The structured view REPLACES the prose body when we have it, and falls
   // back to the prose `<pre>` when we do not — a guard rejection, the storage
   // byte bound, or a lane whose `LaneFindings` arm has not shipped. That
   // fallback is the existing code path, unchanged, and nothing announces it.
   if (state.findings !== undefined) {
-    box.append(renderFindings(doc, state.findings, nowMs, state.itemUrls));
+    const hasGaps = state.gaps !== undefined && state.gaps.length > 0;
+    box.append(renderFindings(doc, state.findings, nowMs, state.itemUrls, hasGaps));
+  } else if (lane === "janitor") {
+    // The one lane whose prose is never shown: the gateway writes it for its CLI
+    // ("Consider cleanup." and the owner's cleanup command), and this extension
+    // never proposes a cleanup. Without the typed answer there is no safe verdict
+    // to give — only where to read one. Gaps still render below.
+    box.append(line(doc, "nimbus-related__status", JANITOR_UNREADABLE));
   } else {
     const pre = doc.createElement("pre");
     pre.className = "nimbus-related__brief";
@@ -1132,6 +1165,15 @@ function renderFailedLaneBody(
     );
     return;
   }
+  if (state.reason === "no_resource") {
+    // The resource lane's `no_term`: unreachable from this UI (the lane runs only a
+    // ready ref), the honest answer to a forged or stale message. No Re-run, for
+    // the same reason — the remedy is a selection.
+    box.append(
+      line(doc, "nimbus-related__status", "Select a resource id first — this lane needs one."),
+    );
+    return;
+  }
   if (state.reason === "stale") {
     box.append(line(doc, "nimbus-related__status", "This run is gone — re-run it."));
     box.append(actionButton(doc, "nimbus-related__action", "Re-run", () => onRerun?.()));
@@ -1188,10 +1230,10 @@ function renderFailedLaneBody(
  * Renders the body of one agent lane — never the shared "related" lane, which
  * keeps its own `relatedBody` render path.
  *
- * Re-run is offered for five of the ten `AgentError` reasons — `not_paired`,
+ * Re-run is offered for five of the eleven `AgentError` reasons — `not_paired`,
  * `stale`, `unreachable`, `server_error`, `agent_failed` — and withheld for the
- * other five (`unauthorized`, `insufficient_scope`, `unsupported`,
- * `not_resolved`, `no_term`).
+ * other six (`unauthorized`, `insufficient_scope`, `unsupported`,
+ * `not_resolved`, `no_term`, `no_resource`).
  *
  * `stale`/`unreachable`/`server_error` are transport-level blips, and
  * `agent_failed` means the run reached the agent and it could not answer (which a
@@ -1213,6 +1255,7 @@ export function renderLaneBody(
   state: LaneState,
   nowMs: number,
   onRerun?: () => void,
+  lane?: AgentLane,
 ): HTMLElement {
   const box = doc.createElement("div");
   box.className = "nimbus-related__lane-body";
@@ -1229,7 +1272,7 @@ export function renderLaneBody(
   }
 
   if (state.kind === "done") {
-    renderDoneLaneBody(doc, box, state, nowMs);
+    renderDoneLaneBody(doc, box, state, nowMs, lane);
     return box;
   }
 
@@ -1340,6 +1383,17 @@ export function renderShell(
   shell.append(renderShellTop(doc, state, onChoose, onFetch, onCapture, onRecapture));
   if (state.captureRefusal !== undefined) {
     shell.append(renderCaptureRefusal(doc, state.captureRefusal));
+  }
+  if (state.notice !== undefined) {
+    const notice = doc.createElement("p");
+    notice.className = "nimbus-related__status nimbus-panel__notice";
+    notice.setAttribute("role", "status");
+    // A live region inserted already holding its text is not reliably announced,
+    // so the panel also moves focus here (`applyStillUsed`) — which a screen
+    // reader always reads. -1: focusable from script, not a Tab stop.
+    notice.tabIndex = -1;
+    notice.textContent = state.notice;
+    shell.append(notice);
   }
   if (state.navAway !== undefined) {
     shell.append(renderNavAway(doc, state.navAway));

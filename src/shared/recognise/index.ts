@@ -81,7 +81,39 @@ function labelFor(product: Product, kind: SurfaceKind): string {
   if (product === "gitlab" && kind === "pr") {
     return "GitLab MR";
   }
+  // Recognised as an `issue` for its lanes (see `montecarlo.ts`), but Monte
+  // Carlo's own pages and URLs call it an alert, and the header says what the
+  // vendor says.
+  if (product === "montecarlo" && kind === "issue") {
+    return "Monte Carlo alert";
+  }
   return `${RULE_BY_PRODUCT[product].name} ${KIND_NAMES[kind]}`;
+}
+
+function suffixOriginForHost(
+  host: (typeof PRODUCT_RULES)[number]["hosts"][number],
+  url: URL,
+  label: string,
+): string | null {
+  if (host.kind !== "suffix" || !url.hostname.endsWith(host.suffix)) {
+    return null;
+  }
+  if (host.excludedLabels?.includes(label) === true) {
+    return null;
+  }
+  // A host nested deeper than one tenant label, where the vendor's tenant is
+  // provably one label (`o1.ingest.us.sentry.io` under `.sentry.io`).
+  if (host.singleLabelTenant === true && url.hostname.slice(0, -host.suffix.length).includes(".")) {
+    return null;
+  }
+  // Shorter than the vendor's documented minimum subdomain length, so the
+  // label cannot be a customer at all. Checked alongside the denylist rather
+  // than inside it: same effect, but derived from a published rule instead of
+  // from somebody having heard of the name.
+  if (host.minTenantLabelLength !== undefined && label.length < host.minTenantLabelLength) {
+    return null;
+  }
+  return `${url.origin}${host.pathPrefix ?? ""}`;
 }
 
 /**
@@ -106,20 +138,10 @@ function suffixEntry(url: URL): ConfiguredOrigin | null {
   const candidates: ConfiguredOrigin[] = [];
   for (const rule of PRODUCT_RULES) {
     for (const host of rule.hosts) {
-      if (host.kind !== "suffix" || !url.hostname.endsWith(host.suffix)) {
-        continue;
+      const origin = suffixOriginForHost(host, url, label);
+      if (origin !== null) {
+        candidates.push({ origin, product: rule.product });
       }
-      if (host.excludedLabels?.includes(label) === true) {
-        continue;
-      }
-      // Shorter than the vendor's documented minimum subdomain length, so the
-      // label cannot be a customer at all. Checked alongside the denylist rather
-      // than inside it: same effect, but derived from a published rule instead of
-      // from somebody having heard of the name.
-      if (host.minTenantLabelLength !== undefined && label.length < host.minTenantLabelLength) {
-        continue;
-      }
-      candidates.push({ origin: `${url.origin}${host.pathPrefix ?? ""}`, product: rule.product });
     }
   }
   return matchOrigin(candidates, url);
@@ -152,8 +174,11 @@ export function recognise(url: string, origins: readonly ConfiguredOrigin[]): Re
   }
   // The URL we hand the gateway. It is the ADDRESS-BAR URL with one narrow
   // change: the matched path prefix is swapped for the matcher's normalised form
-  // (today only Jira does this, upper-casing the issue key). Everything else —
-  // sub-tab segments, query string — is preserved deliberately.
+  // (Jira upper-cases the issue key and Monte Carlo lower-cases its alert UUID;
+  // Sentry's and Monte Carlo's matches consume the sub-path, so their normalised
+  // form is the item root — see `sentry.ts`, `montecarlo.ts`).
+  // Everything else — the query string, any sub-tab segment a matcher leaves
+  // outside `matchedPath` — is preserved deliberately.
   //
   // Canonicalisation is the GATEWAY's job: canonicalizeUrl drops the fragment,
   // utm_*/click-ids and a trailing slash, then the ladder tries the exact key, the
@@ -163,11 +188,23 @@ export function recognise(url: string, origins: readonly ConfiguredOrigin[]): Re
   //
   // Identity normalisation is NOT canonicalisation and stays here: the ladder is
   // case-sensitive, so a lower-cased Jira key would miss rungs 1 and 2 and then
-  // trim away the key entirely on rung 3.
+  // trim away the key entirely on rung 3. A Monte Carlo UUID in upper case
+  // fails the same way, the other way round.
+  //
+  // An address not in normal form (`/issues//4711/…`, a host in another case)
+  // fails the prefix test and falls back to the raw address — except where the
+  // matcher DROPS a sub-path on purpose (Sentry's event id is page state that
+  // must not leave the browser; Monte Carlo's alert root is all it stores). There the normalised path plus the query goes.
   const matchedPrefix = `${split.base}${split.prefix}${match.matchedPath}`;
-  const resolveUrl = url.startsWith(matchedPrefix)
-    ? `${split.base}${split.prefix}${match.path}${url.slice(matchedPrefix.length)}`
-    : url;
+  const dropsSubPath = match.path.split("/").length < match.matchedPath.split("/").length;
+  let resolveUrl: string;
+  if (url.startsWith(matchedPrefix)) {
+    resolveUrl = `${split.base}${split.prefix}${match.path}${url.slice(matchedPrefix.length)}`;
+  } else if (dropsSubPath) {
+    resolveUrl = `${split.base}${split.prefix}${match.path}${parsed.search}`;
+  } else {
+    resolveUrl = url;
+  }
   return {
     ok: true,
     product: entry.product,
@@ -196,6 +233,19 @@ export function surfaceLine(r: Recognition): string | null {
     return null;
   }
   return r.ref === "" ? r.label : `${r.label} · ${r.ref}`;
+}
+
+/**
+ * Does the gateway build an incident record for this page (N8.2, N8.7, N8.8)?
+ *
+ * True on the surface kind a product declares as its `incidentRecordKind` — a
+ * PagerDuty `incident`, a Sentry or Monte Carlo `issue` — and nowhere else. The
+ * ONE gate for the incident-record section: the worker checks it before any request
+ * (`handleIncident`) and the panel before mounting the section, so the two
+ * cannot disagree about which pages carry one.
+ */
+export function hasIncidentRecord(r: Recognition): r is Extract<Recognition, { ok: true }> {
+  return r.ok && RULE_BY_PRODUCT[r.product].incidentRecordKind === r.kind;
 }
 
 /**

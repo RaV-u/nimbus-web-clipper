@@ -8,12 +8,15 @@ import {
   type ResolveItemIdsFn,
   resolveItemUrls,
 } from "../../src/background/item-urls.ts";
+import type { ExcellenceFindings } from "../../src/shared/excellence.ts";
 import type {
   CatchupFindings,
   DecisionsFindings,
   ExpertFindings,
   GlossaryFindings,
+  HuddleFindings,
   ImpactFindings,
+  JanitorFindings,
   LaneFindings,
   OncallFindings,
   OwnershipFindings,
@@ -303,7 +306,7 @@ describe("itemIdsOf", () => {
     expect(itemIdsOf(findings)).toEqual(["github:acme/web#9", "github:acme/web#10", "jira:PROJ-1"]);
   });
 
-  it("returns [] for why, glossary, decisions, impact, ownership and oncall", () => {
+  it("returns [] for why, glossary, decisions, impact, ownership, oncall, huddle, excellence and janitor", () => {
     const why: WhyFindings = {
       kind: "why",
       findings: [],
@@ -375,7 +378,53 @@ describe("itemIdsOf", () => {
       ],
       counts: { messages: 1, priorIncidents: 1 },
     };
-    const cases: readonly LaneFindings[] = [why, glossary, decisions, impact, ownership, oncall];
+    // A teammate's items reach this gateway as a federated projection: a title,
+    // a snippet, a service and a time, with no item id and no URL to resolve.
+    const huddle: HuddleFindings = {
+      kind: "huddle",
+      query: { sinceMs: 1 },
+      contributions: [
+        {
+          who: null,
+          prs: [{ title: "t", snippet: "s", service: "github", modifiedAt: 1 }],
+          tickets: [],
+          incidents: [],
+          omitted: { prs: 0, tickets: 0, incidents: 0 },
+        },
+      ],
+    };
+    // A recency verdict about a resource id: no item id anywhere on it.
+    const janitor: JanitorFindings = {
+      kind: "janitor",
+      query: { idleDays: 14 },
+      idle: false,
+      proposalSuppressed: false,
+      peersClear: 1,
+      peersTouched: [],
+    };
+    // A read of the owner's own declared services: ids and metrics, no item id.
+    const excellence: ExcellenceFindings = {
+      kind: "excellence",
+      generatedAt: 1,
+      query: { windowDays: 30 },
+      services: [{ id: "pay", declared: true, owners: [] }],
+      change: { ok: false, reason: "x" },
+      dora: { ok: false, reason: "x" },
+      flags: { ok: false, reason: "x" },
+      incidents: { ok: false, reason: "x" },
+      omitted: { services: 0, changeRows: 0, incidents: 0, staleKeys: 0, flagLines: 0 },
+    };
+    const cases: readonly LaneFindings[] = [
+      janitor,
+      excellence,
+      why,
+      glossary,
+      decisions,
+      impact,
+      ownership,
+      oncall,
+      huddle,
+    ];
     for (const findings of cases) {
       expect(itemIdsOf(findings)).toEqual([]);
     }

@@ -12,10 +12,17 @@
       <p id="lookup" class="popup__lookup" hidden></p>
       <label class="popup__label" for="tags">Tags (comma-separated)</label>
       <input id="tags" class="popup__tags" type="text" placeholder="research, work" />
+      <fieldset id="tag-suggestions" class="popup__suggestions" aria-label="Recent tags" hidden></fieldset>
       <div class="popup__actions">
         <button id="clip-page" type="button">Clip page</button>
         <button id="clip-selection" type="button">Clip selection</button>
+        <button id="clip-as-pdf" type="button" hidden>Clip as PDF</button>
       </div>
+      <fieldset id="capture-shape" class="popup__shape">
+        <legend class="popup__shape-legend">Clip page as</legend>
+        <label><input type="radio" name="capture-shape" value="readable" checked /> Readable</label>
+        <label><input type="radio" name="capture-shape" value="full" /> Full page</label>
+      </fieldset>
       <section id="preview" class="preview" hidden>
         <h2 class="preview__heading">This is what gets sent</h2>
         <div id="preview-body"></div>
@@ -32,6 +39,7 @@
         <button id="queue-retry-all" type="button" class="queue__retry-all">Retry all</button>
       </section>
       <output id="status" class="popup__status"></output>
+      <div id="scope-guidance" hidden></div>
     </main>
     <script src="popup.js"></script>
   </body>

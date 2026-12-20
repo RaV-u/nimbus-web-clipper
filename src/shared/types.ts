@@ -26,6 +26,32 @@ export interface ClipSource {
   readonly leadImage?: string;
 }
 
+/**
+ * What an `article` clip captures: `readable` is the Readability extraction,
+ * `full` is the page's visible text, normalised and capped.
+ */
+export type CaptureShape = "readable" | "full";
+
+export function isCaptureShape(v: unknown): v is CaptureShape {
+  return v === "readable" || v === "full";
+}
+
+/** Where a transcript clip's text came from: YouTube's panel, or an HTML5 caption track. */
+export type TranscriptSource = "youtube" | "track";
+
+export function isTranscriptSource(v: unknown): v is TranscriptSource {
+  return v === "youtube" || v === "track";
+}
+
+/**
+ * The most a full-page capture may carry, in UTF-16 units. Each unit is at most
+ * three UTF-8 bytes (a surrogate pair is two units for four bytes), so 200,000
+ * is at most ~600 KB; `normaliseFullPageText` strips control characters and
+ * replaces lone surrogates, so none costs a 6-byte JSON escape. The request stays under the gateway's 1 MiB limit
+ * with room for metadata — and far beyond what the store keeps.
+ */
+export const MAX_FULL_PAGE_CHARS = 200_000;
+
 export interface CaptureResult {
   readonly url: string;
   readonly canonicalUrl?: string;
@@ -49,7 +75,32 @@ export interface CaptureResult {
   readonly mode: "article" | "selection";
   readonly body: string;
   readonly readableFound: boolean;
+  /**
+   * The shape the worker REQUESTED for an `article` capture; absent on a
+   * selection. Set by the worker, never by the page (a page cannot be trusted to
+   * say what it was asked for), and never sent — `ClipPayload` is the wire shape
+   * and does not have this field.
+   */
+  readonly shape?: CaptureShape;
+  /**
+   * Set by the page when the clip's body is a video transcript, so the preview
+   * and result lines can say so; absent otherwise, and dropped from a
+   * `selection` result by the worker. Never sent — `ClipPayload` is the wire
+   * shape and does not have this field.
+   */
+  readonly transcript?: TranscriptSource;
+  /**
+   * Set by the page when a readable capture found no article and fell back to
+   * the page's main section (`"main"`) or its whole visible text (`"page"`), so
+   * the preview and result lines can say so; never together with `transcript`,
+   * and dropped from a `selection` or full-shape result by the worker. Never
+   * sent — `ClipPayload` is the wire shape and does not have this field.
+   */
+  readonly fallback?: CaptureFallback;
 }
+
+/** Where a readable capture's text came from when there was no article. */
+export type CaptureFallback = "main" | "page";
 
 export interface Connection {
   readonly origin: string;
@@ -151,7 +202,9 @@ export const PRODUCT_IDS = [
   "jenkins",
   "jira",
   "linear",
+  "montecarlo",
   "pagerduty",
+  "sentry",
 ] as const;
 
 /** A product whose pages the client can recognise. */
@@ -293,6 +346,12 @@ export interface ResolveCandidate {
  */
 export interface ResolvedItem extends ResolveCandidate {
   readonly modifiedAt: number;
+  /**
+   * The row's `metadata.branch` (gateway v10.13.0+), when it has one and it is
+   * sendable (`isSendableBranch`). The deploy verdict's `target_ref`. Absent on
+   * an older gateway, and on an item with no branch.
+   */
+  readonly branch?: string;
 }
 
 /**
@@ -302,7 +361,7 @@ export interface ResolvedItem extends ResolveCandidate {
  * Duplicated here rather than imported: the gateway is a SEPARATE repository, and
  * this extension ships with no `node_modules` ("bundled, no runtime deps"), so
  * there is nothing to import from and a vendored package would drift the same way
- * a literal does. Roadmap Phase 8 (the Nimbus SDK) is where a genuinely shared
+ * a literal does. The SDK gateway client (ROADMAP.md, Ecosystem) is where a genuinely shared
  * constant can live. If upstream renames either value, the captured-copy header
  * silently degrades to the ordinary resolved arm — it does not break, it stops
  * being honest. That is the failure mode to know about.
@@ -475,10 +534,20 @@ export type FetchError =
  * holding this, and what just changed — so with no term selected it is the first
  * lane an incident renders. Being incident-only, its position moves nothing on any
  * other surface.
+ *
+ * `huddle` is THIRD: it is summoned (see `LaneRule`), so it renders only when the
+ * user asked for it by name — and then it is the answer they asked for, ahead of
+ * whatever the page offers. `excellence` follows it directly: the two whole-scope
+ * summoned questions are grouped, and `huddle` stays the palette's first (default)
+ * row. `janitor` follows them for the same reason: it renders only
+ * when the user asked "is this resource still used?" about a selection.
  */
 export const AGENT_LANES = [
   "glossary",
   "oncall",
+  "huddle",
+  "excellence",
+  "janitor",
   "impact",
   "expert",
   "why",
@@ -491,8 +560,8 @@ export type AgentLane = (typeof AGENT_LANES)[number];
 /**
  * What a lane needs before it can be asked anything.
  *
- * A discriminated union rather than two parallel tables, because the two arms
- * are genuinely exclusive and each carries a field the other must not have:
+ * A discriminated union rather than parallel tables, because the arms are
+ * genuinely exclusive and each carries a field the others must not have:
  *
  * - `page` — the lane's whole input is derived from the page, so it must declare
  *   which recognised `SurfaceKind`s it belongs on. Every lane through C2.3.
@@ -501,6 +570,10 @@ export type AgentLane = (typeof AGENT_LANES)[number];
  *   term more or less answerable. Declaring `surfaces` on this arm is a type
  *   error, which is the point — it stops a future editor from "fixing" the
  *   asymmetry by pinning glossary to the surfaces that happen to exist today.
+ * - `summoned` — the lane takes no input at all and appears only when the user
+ *   asks for it by name (from the palette). No surface list, for the term arm's
+ *   reason; and unlike both other arms it FAILS CLOSED on an unknown roster — see
+ *   `lanesFor`.
  *
  * Keyed by `AgentLane`, so adding a lane without declaring its rule stays a type
  * error rather than a lane that silently appears everywhere — the property C2.3
@@ -532,7 +605,9 @@ export type LaneSurfaceMap = Readonly<Partial<Record<SurfaceKind, LaneScope>>>;
 
 export type LaneRule =
   | { readonly input: "page"; readonly surfaces: LaneSurfaceMap }
-  | { readonly input: "term" };
+  | { readonly input: "term" }
+  | { readonly input: "summoned" }
+  | { readonly input: "resource" };
 
 /**
  * Which lane belongs where, and on what input.
@@ -559,6 +634,18 @@ export const LANE_RULES: Record<AgentLane, LaneRule> = {
   // named incident (`requireOncallParams` upstream), and an incident page is the one
   // surface that names one. Item scope — the resolved incident's id is the input.
   oncall: { input: "page", surfaces: { incident: "item" } },
+  // "What has my team been doing?" — `POST /v1/agents/huddle` with `{}`: the gateway
+  // fans out to the owner's paired teammates. Nothing from the page is sent, so it
+  // belongs on no surface; the user summons it from the palette.
+  huddle: { input: "summoned" },
+  // "How are my services doing?" — `POST /v1/agents/excellence` with `{}`: a local read
+  // of every declared service. Nothing from the page is sent and nothing leaves the
+  // machine, so it belongs on no surface; the user summons it from the palette.
+  excellence: { input: "summoned" },
+  // "Is this resource still used?" — `POST /v1/agents/janitor` with `{ resourceRef }`:
+  // the gateway asks every paired teammate's gateway whether it has mentioned that id
+  // lately. The input is a selection, set only by an explicit gesture; no surface.
+  janitor: { input: "resource" },
   impact: { input: "page", surfaces: { pr: "item", file: "file" } },
   expert: {
     input: "page",
@@ -585,6 +672,22 @@ export const LANE_RULES: Record<AgentLane, LaneRule> = {
 };
 
 /**
+ * Is this a lane that appears only when the gateway's roster NAMES it?
+ *
+ * Page and term lanes rendered before the roster existed, so a roster we could not
+ * read must leave them as they were ("filter nothing"). A summoned lane (`huddle`,
+ * `excellence`) and a resource lane (`janitor`) never did, so not knowing is no
+ * reason to offer them — and `huddle` and `janitor` send something off this
+ * machine to teammates' gateways. One
+ * predicate for `lanesFor`, `offeredLanes` and `offeredOnAnyPage`, so the three
+ * cannot disagree.
+ */
+export function failsClosed(lane: AgentLane): boolean {
+  const { input } = LANE_RULES[lane];
+  return input === "summoned" || input === "resource";
+}
+
+/**
  * Does this page-derived lane belong on this surface?
  *
  * Always false for a term lane — not because a term lane is unwelcome on the
@@ -594,6 +697,7 @@ export const LANE_RULES: Record<AgentLane, LaneRule> = {
  * than throwing keeps the two call sites (the panel's render gate and the
  * handler's forged-message check) from each inventing their own default.
  */
+
 export function laneBelongsOnSurface(lane: AgentLane, kind: SurfaceKind): boolean {
   return scopeForLane(lane, kind) !== null;
 }
@@ -712,6 +816,12 @@ export const AGENT_ERRORS = [
    * never the source of.
    */
   "no_term",
+  /**
+   * A `{input:"resource"}` lane was asked to run with no resource ref — the
+   * resource lane's `no_term`, for the same reason: a forged or stale message
+   * deserves an answer that names what is missing.
+   */
+  "no_resource",
   "stale",
   "unreachable",
   "server_error",

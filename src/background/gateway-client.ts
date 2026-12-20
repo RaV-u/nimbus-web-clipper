@@ -3,6 +3,7 @@ import { type ConnectorHealth, parseConnectorHealth } from "../shared/connector-
 import { endpointUrl, type GatewayEndpoint, isLoopbackOrigin } from "../shared/gateway.ts";
 import { isObject } from "../shared/is-object.ts";
 import { parseRelatedHit, type RelatedQuery } from "../shared/related.ts";
+import { isSendableBranch } from "../shared/services.ts";
 import {
   type AgentError,
   type AgentLane,
@@ -54,14 +55,37 @@ export function parseRetryAfterMs(header: string | null): number {
   return Math.min(Number(header.trim()) * 1000, MAX_RETRY_AFTER_MS);
 }
 
+/** Statuses the `Response` constructor refuses a body for — none of today's
+ *  routes send them, but rebuilding with `text` anyway would throw instead
+ *  of reaching the caller's status branches. */
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+/**
+ * Read `res`'s body to text and rebuild a `Response` from it, status and
+ * headers intact. Called from inside `postJsonAt`/`getJsonAt`'s `withTimeout`
+ * callback, before the abort timer is cleared, so a body that never finishes
+ * is cut off exactly like a response whose headers never arrive — not left
+ * to hang past the timeout the route's doc comment promises.
+ */
+async function bufferBody(res: Response): Promise<Response> {
+  const text = await res.text();
+  return new Response(NULL_BODY_STATUSES.has(res.status) ? null : text, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
+
 /**
  * The URL-taking core of a POST. Extracted so routes with a path parameter
  * (`/v1/agents/{agent}`) can supply a caller-built URL while everything else
  * keeps going through `postJson`'s `GatewayEndpoint` lookup — one timeout/abort
  * implementation, not a parallel one for agents.
  *
- * The timeout bounds the wait for HEADERS: it is cleared once the `Response`
- * arrives, before any route reads its (small) body.
+ * The timeout bounds the wait for HEADERS **and** the body: the body is read
+ * to text under the same deadline before this returns, via `bufferBody`, so a
+ * route's later `await readJson(res)` just parses already-buffered text and
+ * can never hang on a gateway that answers and then stalls its body stream.
  */
 async function postJsonAt(
   doFetch: FetchLike,
@@ -70,14 +94,15 @@ async function postJsonAt(
   headers: Record<string, string>,
   timeoutMs: number,
 ): Promise<Response> {
-  return await withTimeout(timeoutMs, (signal) =>
-    doFetch(url, {
+  return await withTimeout(timeoutMs, async (signal) => {
+    const res = await doFetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify(body),
       signal,
-    }),
-  );
+    });
+    return await bufferBody(res);
+  });
 }
 
 async function postJson(
@@ -98,13 +123,14 @@ async function getJsonAt(
   headers: Record<string, string>,
   timeoutMs: number,
 ): Promise<Response> {
-  return await withTimeout(timeoutMs, (signal) =>
-    doFetch(url, {
+  return await withTimeout(timeoutMs, async (signal) => {
+    const res = await doFetch(url, {
       method: "GET",
       headers,
       signal,
-    }),
-  );
+    });
+    return await bufferBody(res);
+  });
 }
 
 async function getJson(
@@ -320,14 +346,27 @@ function parseCandidate(v: unknown): ResolveCandidate | null {
   };
 }
 
-/** A candidate plus freshness. `modified_at` is the ONLY snake_case field on the
- *  wire, and this is the only place it is spelled that way. */
+/**
+ * A candidate plus freshness, and the page's branch when the gateway has one.
+ * `modified_at` is the ONLY snake_case field on the wire, and this is the only
+ * place it is spelled that way.
+ *
+ * `branch` (gateway v10.13.0+: the row's `metadata.branch`, a PR's source
+ * branch or a CI run's) is what the deploy verdict sends as `target_ref`. It is
+ * optional on the wire, so one this client could not send — empty, over
+ * `MAX_BRANCH_LEN`, not a string — is dropped, never a reason to refuse the item.
+ */
 function parseItem(v: unknown): ResolvedItem | null {
   const base = parseCandidate(v);
   if (base === null || !isObject(v) || typeof v["modified_at"] !== "number") {
     return null;
   }
-  return { ...base, modifiedAt: v["modified_at"] };
+  const branch = v["branch"];
+  return {
+    ...base,
+    modifiedAt: v["modified_at"],
+    ...(isSendableBranch(branch) ? { branch } : {}),
+  };
 }
 
 /**

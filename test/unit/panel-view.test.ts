@@ -655,6 +655,39 @@ describe("renderLaneBody", () => {
     expect(el.textContent).toContain("## Impact");
   });
 
+  // The gateway's janitor prose is written for its CLI: "Consider cleanup." and the
+  // owner's cleanup command. The extension never proposes a cleanup, so when the
+  // typed answer is missing (guard rejection, byte bound) the prose is withheld.
+  it("withholds the janitor's prose when the typed answer is missing", () => {
+    const el = renderLaneBody(
+      document,
+      {
+        kind: "done",
+        brief: "Idle ≥ 30d across 2 peer(s). Consider cleanup.",
+        gaps: [{ category: "missing_connector", detail: "peer bob unreachable" }],
+      },
+      NOW,
+      undefined,
+      "janitor",
+    );
+    expect(el.textContent).not.toContain("Consider cleanup");
+    expect(el.querySelector("pre")).toBeNull();
+    expect(el.textContent).toContain("can't show");
+    expect(el.textContent).toContain("nimbus janitor");
+    expect(el.textContent).toContain("peer bob unreachable");
+  });
+
+  it("keeps the prose fallback for every other lane", () => {
+    const el = renderLaneBody(
+      document,
+      { kind: "done", brief: "Plain answer." },
+      NOW,
+      undefined,
+      "why",
+    );
+    expect(el.querySelector("pre")?.textContent).toBe("Plain answer.");
+  });
+
   it("shows progress while running, with no result text", () => {
     const el = renderLaneBody(document, { kind: "running", runId: "r1" }, NOW);
     expect(el.textContent).toContain("Working");
@@ -747,6 +780,7 @@ describe("renderLaneBody", () => {
       "unsupported",
       "not_resolved",
       "no_term",
+      "no_resource",
     ] as const) {
       const el = renderLaneBody(document, { kind: "failed", reason }, NOW, () => undefined);
       expect(el.querySelector("button")).toBeNull();
@@ -775,6 +809,7 @@ describe("renderLaneBody", () => {
       "unsupported",
       "not_resolved",
       "no_term",
+      "no_resource",
       "agent_failed",
       "unreachable",
       "server_error",
@@ -846,6 +881,17 @@ describe("renderLaneBody", () => {
   // The strongest guard, and the one that survives every rewording: no two reasons
   // may render the same sentence. Collapsing any two is how each of this branch's
   // copy bugs began.
+  it("asks for a resource id when a resource lane had none", () => {
+    const el = renderLaneBody(
+      document,
+      { kind: "failed", reason: "no_resource" },
+      NOW,
+      () => undefined,
+    );
+    expect(el.textContent).toContain("Select a resource id first — this lane needs one.");
+    expect(el.querySelector("button")).toBeNull();
+  });
+
   it("gives every AgentError its own distinct copy", () => {
     const seen = new Map<string, string>();
     for (const reason of AGENT_ERRORS) {
@@ -1131,6 +1177,50 @@ describe("renderLaneBody", () => {
     );
   });
 
+  // The huddle view renders no gaps of its own; the lane body appends them once.
+  // ...and claims no "No activity" about teammates nobody could ask.
+  test("a team catch-up with no paired teammates says so exactly once", () => {
+    const gap = "no paired peers — run `nimbus team pair`";
+    const el = renderLaneBody(
+      document,
+      {
+        kind: "done",
+        brief: "prose",
+        findings: { kind: "huddle", query: { sinceMs: 86_400_000 }, contributions: [] },
+        // The category the gateway really sends (`pushFederationReachGaps`).
+        gaps: [{ category: "missing_connector", detail: gap }],
+      },
+      NOW,
+    );
+    expect(el.textContent?.split(gap)).toHaveLength(2);
+    expect(el.textContent).not.toContain("No activity");
+    expect(el.querySelector("pre.nimbus-related__brief")).toBeNull();
+  });
+
+  test("an excellence answer renders through its own view, not the prose fallback", () => {
+    const el = renderLaneBody(
+      document,
+      {
+        kind: "done",
+        brief: "prose",
+        findings: {
+          kind: "excellence",
+          generatedAt: NOW,
+          query: { windowDays: 30 },
+          services: [{ id: "pay-service", declared: true, owners: [] }],
+          change: { ok: false, reason: "no change data" },
+          dora: { ok: false, reason: "no DORA data" },
+          flags: { ok: false, reason: "no flag data" },
+          incidents: { ok: false, reason: "no incident data" },
+          omitted: { services: 0, changeRows: 0, incidents: 0, staleKeys: 0, flagLines: 0 },
+        },
+      },
+      NOW,
+    );
+    expect(el.textContent).toContain("pay-service");
+    expect(el.querySelector("pre.nimbus-related__brief")).toBeNull();
+  });
+
   test("an EMPTY gaps list renders no gaps box at all", () => {
     const el = renderLaneBody(document, { kind: "done", brief: "prose", gaps: [] }, NOW);
     expect(el.querySelector(".nimbus-findings__gaps")).toBeNull();
@@ -1226,6 +1316,28 @@ describe("the navigated-away notice", () => {
     expect(classes[0]).toContain("nimbus-related__header-state");
     expect(classes[1]).toContain("nimbus-related__navaway");
     expect(shell.querySelectorAll("[disabled]")).toHaveLength(0);
+  });
+});
+
+describe("the panel notice", () => {
+  // A live region inserted already holding its text is not reliably announced, so
+  // the notice is also a focus target: the panel moves focus onto it.
+  it("is a focusable status line between the header and the lanes", () => {
+    const shell = renderShell(document, {
+      header: { kind: "loading" },
+      lanes: [],
+      notice: "Nimbus can't answer here.",
+    });
+    const notice = shell.querySelector<HTMLElement>(".nimbus-panel__notice");
+    expect(notice?.textContent).toBe("Nimbus can't answer here.");
+    expect(notice?.getAttribute("role")).toBe("status");
+    expect(notice?.getAttribute("tabindex")).toBe("-1");
+    expect(shell.children[1]).toBe(notice);
+  });
+
+  it("renders nothing when there is no notice", () => {
+    const shell = renderShell(document, { header: { kind: "loading" }, lanes: [] });
+    expect(shell.querySelector(".nimbus-panel__notice")).toBeNull();
   });
 });
 

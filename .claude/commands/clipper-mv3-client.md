@@ -198,6 +198,9 @@ lane quietly disappear here rather than fail, and no gate in either repo notices
   `docs/*.md` and every `src/**/*.ts` for `docs/superpowers/<kind>/<date>-<slug>.md` and
   fails on a dangling reference. The one allowed exception is `INTENTIONALLY_PRUNED`, and
   the rule for adding to it is that the *surrounding prose* tells the reader the file is gone.
+  The same file also fails on a `ROADMAP.md#anchor` (from README, CONTRIBUTING, CLAUDE.md
+  or `docs/*.md`) or an in-roadmap `#anchor` that names no heading — renaming a roadmap
+  heading means updating its inbound links.
 - **The manifest is TypeScript.** `esbuild.mjs` imports `composeManifest` directly, which is
   why the build runs `bun esbuild.mjs` and never `node esbuild.mjs`.
 - **`keyed-store.ts` is the single-writer lock's named home, not its only copy.** The two
@@ -269,8 +272,8 @@ prove the popup button).
   build time — and the worker's has an MV3 reason besides, stated in its own comment.
 - **Cognitive complexity S3776 caps at 15** and has forced extractions repeatedly:
   `parseAgentRunBody` out of `getAgentRun`, `openPanelForCue` out of the message router,
-  and then the router itself into seven order-preserving slices (`routeCapturePair` /
-  `routeIndexReads` / `routeQueueAndConnection` / `routeDeploy` / `routeDora` /
+  and then the router itself into nine order-preserving slices (`routeCapturePair` /
+  `routeIndexReads` / `routeQueueAndConnection` / `routeDeploy` / `routePrereview` / `routeIncident` / `routeDora` /
   `routePalette` / `routeSubRouters`, a couple of dozen branches between them). Order is load-bearing there: the guards are not
   disjoint by construction, only by the sequence they run in, so a new branch goes in its
   slice — not at the top.

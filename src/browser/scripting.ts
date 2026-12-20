@@ -1,52 +1,87 @@
-import { isCanonicalRejection } from "../shared/canonical.ts";
-import { isSourceShape } from "../shared/clip.ts";
+import { isCaptureResult } from "../shared/messages.ts";
 import {
   PANEL_HOST_ID,
   PANEL_INTENT_HOOK,
   type PaletteInit,
   type PanelIntent,
 } from "../shared/panel-host.ts";
-import type { CaptureResult, CueState, ToastState } from "../shared/types.ts";
-
-function isCaptureResult(v: unknown): v is CaptureResult {
-  if (typeof v !== "object" || v === null) {
-    return false;
-  }
-  const o = v as Record<string, unknown>;
-  return (
-    typeof o["url"] === "string" &&
-    (o["canonicalUrl"] === undefined || typeof o["canonicalUrl"] === "string") &&
-    (o["canonicalRejected"] === undefined || isCanonicalRejection(o["canonicalRejected"])) &&
-    // Shallow for the reason given in messages.ts's isCaptureResult.
-    (o["source"] === undefined || isSourceShape(o["source"])) &&
-    typeof o["title"] === "string" &&
-    (o["mode"] === "article" || o["mode"] === "selection") &&
-    typeof o["body"] === "string" &&
-    typeof o["readableFound"] === "boolean"
-  );
-}
+import type { CaptureResult, CaptureShape, CueState, ToastState } from "../shared/types.ts";
 
 /**
  * Inject the bundled capture.js (which sets globalThis.__nimbusCapture), then call it
- * via a tiny func injection whose completion value is the CaptureResult. The two-step
+ * via a tiny func injection whose completion value is the promise that global
+ * returns; executeScript resolves it to the CaptureResult. The two-step
  * keeps the heavy Readability bundle out of the func body (func cannot carry imports).
+ *
+ * `shape` reaches the page only for an `article` capture — a selection is the
+ * selection whatever the remembered default. The page is untrusted: a valid
+ * `shape` it returns is DROPPED and the shape this call requested is attached
+ * instead (article only; a selection result carries none), while an invalid one
+ * makes `isCaptureResult` reject the whole result — so a hostile page can only
+ * spoil its own clip. The popup calls this directly, so this is where the shape
+ * is set for every caller.
+ *
+ * `opts.interactive` (default `true`) goes to the page as a third argument on
+ * an `article` capture: `false` lets the transcript readers use only what the
+ * page already shows — no click, no track switch, no wait (a research brief).
+ * A `transcript` marker is kept on an article result and dropped from a
+ * selection one, as `shape` is: a selection is never a transcript.
+ *
+ * A result whose `mode` is not the one asked for is refused like any other
+ * unusable result: it is not the capture this call requested.
  */
 export async function runCapture(
   tabId: number,
   mode: "article" | "selection",
+  shape: CaptureShape = "readable",
+  opts?: { readonly interactive?: boolean },
 ): Promise<CaptureResult> {
+  const interactive = opts?.interactive ?? true;
   await chrome.scripting.executeScript({ target: { tabId }, files: ["capture.js"] });
   const results = await chrome.scripting.executeScript({
     target: { tabId },
-    func: (m: "article" | "selection") =>
-      (globalThis as unknown as { __nimbusCapture: (m: string) => unknown }).__nimbusCapture(m),
-    args: [mode],
+    // Rest-spread so a selection call passes exactly one argument, not a
+    // trailing `undefined` the page could tell apart. The page global is async;
+    // executeScript resolves the promise it returns.
+    func: (...a: unknown[]) =>
+      (globalThis as unknown as { __nimbusCapture: (...a: unknown[]) => unknown }).__nimbusCapture(
+        ...a,
+      ),
+    args: mode === "article" ? [mode, shape, { interactive }] : [mode],
   });
   const value = results[0]?.result;
-  if (!isCaptureResult(value)) {
+  if (!isCaptureResult(value) || value.mode !== mode) {
     throw new Error("capture failed");
   }
-  return value;
+  const { shape: _ignored, transcript, fallback, ...rest } = value;
+  if (mode === "selection") {
+    return rest;
+  }
+  return {
+    ...rest,
+    shape,
+    ...(transcript === undefined ? {} : { transcript }),
+    // The full shape is the whole page by request, never a fallback to it.
+    ...(fallback === undefined || shape === "full" ? {} : { fallback }),
+  };
+}
+
+/**
+ * The page's own `document.contentType`, or null when it cannot be read (a
+ * restricted page, a tab without host access, a closed tab). The `func` is
+ * serialised into the page, so it references nothing from this bundle.
+ */
+export async function probeContentType(tabId: number): Promise<string | null> {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => document.contentType,
+    });
+    const value: unknown = results[0]?.result;
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Inject the bundled panel.js into a tab. The script self-toggles on re-injection. */
@@ -67,15 +102,17 @@ async function callIntentHook(tabId: number, intent: PanelIntent): Promise<boole
   const results = await chrome.scripting.executeScript({
     target: { tabId },
     func: (hostId: string, hookName: string, it: PanelIntent) => {
-      const host = document.getElementById(hostId) as
-        | (HTMLElement & Record<string, unknown>)
-        | null;
-      const hook = host?.[hookName];
-      if (typeof hook !== "function") {
-        return false;
+      // Every match, not getElementById's first: a page can plant a decoy under
+      // the id ahead of the real host, and missing the hook here would re-inject
+      // the self-toggling panel.js — closing the very panel being handed this.
+      for (const host of document.querySelectorAll(`#${hostId}`)) {
+        const hook = (host as HTMLElement & Record<string, unknown>)[hookName];
+        if (typeof hook === "function") {
+          (hook as (i: PanelIntent) => void)(it);
+          return true;
+        }
       }
-      (hook as (i: PanelIntent) => void)(it);
-      return true;
+      return false;
     },
     args: [PANEL_HOST_ID, PANEL_INTENT_HOOK, intent],
   });

@@ -568,16 +568,50 @@ describe("panel-in-page teardown / self-toggle", () => {
     expect(document.documentElement.querySelectorAll(`#${HOST_ID}`)).toHaveLength(0);
   });
 
-  test("a stray host lacking the teardown hook is simply removed (fallback branch)", async () => {
-    const stale = document.createElement("div");
-    stale.id = HOST_ID;
-    document.documentElement.append(stale);
+  // A page can plant an element under the panel's id. It carries no teardown
+  // hook — that expando is set from the extension's isolated world, which page
+  // script cannot reach — so it is a decoy: removed, and the panel mounts in the
+  // same press rather than the press being swallowed.
+  test("a host planted by the page is removed and the panel mounts on the same press", async () => {
+    harness.sendMessage.mockResolvedValue({ kind: "related", ok: true, items: [] });
+    const planted = document.createElement("div");
+    planted.id = HOST_ID;
+    const plantedRoot = planted.attachShadow({ mode: "open" });
+    document.documentElement.append(planted);
 
     await loadPanel();
 
-    expect(host()).toBeNull();
-    // The fallback path never mounts a fresh panel in the same pass.
-    expect(harness.sendMessage).not.toHaveBeenCalled();
+    expect(planted.isConnected).toBe(false);
+    expect(plantedRoot.childNodes).toHaveLength(0);
+    expect(host()).not.toBe(planted);
+    expect(shadow()?.querySelector(".nimbus-related")).toBeInstanceOf(HTMLElement);
+  });
+
+  test("every planted host is removed, not just the first, and only one panel exists", async () => {
+    harness.sendMessage.mockResolvedValue({ kind: "related", ok: true, items: [] });
+    for (let i = 0; i < 2; i++) {
+      const planted = document.createElement("div");
+      planted.id = HOST_ID;
+      document.documentElement.append(planted);
+    }
+
+    await loadPanel();
+
+    const hosts = document.documentElement.querySelectorAll(`#${HOST_ID}`);
+    expect(hosts).toHaveLength(1);
+    expect(hosts[0]?.shadowRoot?.querySelector(".nimbus-related")).toBeInstanceOf(HTMLElement);
+  });
+
+  test("a decoy planted beside an open panel never stops the press from closing it", async () => {
+    harness.sendMessage.mockResolvedValue({ kind: "related", ok: true, items: [] });
+    await loadPanel();
+    const planted = document.createElement("div");
+    planted.id = HOST_ID;
+    document.documentElement.prepend(planted);
+
+    await loadPanel();
+
+    expect(document.documentElement.querySelectorAll(`#${HOST_ID}`)).toHaveLength(0);
   });
 });
 
@@ -1405,10 +1439,10 @@ describe("panel-in-page capture state machine", () => {
     },
   };
 
-  // A genuinely unrecognised page — `handleResolve` never calls the gateway
-  // for one (its own `!recognition.ok` short-circuit), so a re-resolve of
-  // this exact response is what a real re-resolve after capturing here would
-  // actually return: the SAME miss, forever. See FIX 2 below.
+  // A genuinely unrecognised page — `handleResolve` never RESOLVES one (its own
+  // `!recognition.ok` short-circuit; paired, it reads only the agent roster), so a
+  // re-resolve of this exact response is what a real re-resolve after capturing
+  // here would actually return: the SAME miss, forever. See FIX 2 below.
   const UNRECOGNISED_RESOLVE = {
     kind: "resolve",
     ok: true,
@@ -1625,6 +1659,66 @@ describe("panel-in-page capture state machine", () => {
     expect(headerText()).toContain("Runbook");
     // Never claims connector/indexed status it does not have on this path.
     expect(panel.querySelector(".nimbus-related__capture")).toBeNull();
+  });
+
+  it("a transcript save says so instead of 'Saved a copy'", async () => {
+    const sent: string[] = [];
+    const panel = await mountPanelWithScript(sent, {
+      resolve: [UNRECOGNISED_RESOLVE, UNRECOGNISED_RESOLVE],
+      capture: [
+        {
+          kind: "capture",
+          ok: true,
+          capture: { ...CAPTURE, transcript: "youtube" },
+          preview: null,
+        },
+      ],
+      clip: [{ kind: "clip", ok: true, status: "created", bookmarked: false }],
+    });
+    clickCapture(panel);
+    await flush();
+    expect(headerText()).toContain("Saved the video's transcript for “Runbook” to Nimbus.");
+    expect(headerText()).not.toContain("Saved a copy");
+  });
+
+  it.each([
+    ["main", "Saved the main section of “Runbook” to Nimbus."],
+    ["page", "Saved the text of “Runbook” to Nimbus."],
+  ] as const)(
+    "a %s fallback save names the part instead of 'Saved a copy'",
+    async (fallback, line) => {
+      const sent: string[] = [];
+      const panel = await mountPanelWithScript(sent, {
+        resolve: [UNRECOGNISED_RESOLVE, UNRECOGNISED_RESOLVE],
+        capture: [{ kind: "capture", ok: true, capture: { ...CAPTURE, fallback }, preview: null }],
+        clip: [{ kind: "clip", ok: true, status: "created", bookmarked: false }],
+      });
+      clickCapture(panel);
+      await flush();
+      expect(headerText()).toContain(line);
+      expect(headerText()).not.toContain("Saved a copy");
+    },
+  );
+
+  // A summon the roster refused is not a pending request: when a later reload of the
+  // same view (here, the re-resolve after a save) learns the gateway serves huddle,
+  // the lane must not appear unasked.
+  it("a refused summon does not surface on a later reload of the same view", async () => {
+    const sent: string[] = [];
+    const panel = await mountPanelWithScript(sent, {
+      resolve: [
+        { ...UNRECOGNISED_RESOLVE, offeredLanes: ["glossary"] },
+        { ...UNRECOGNISED_RESOLVE, offeredLanes: ["glossary", "huddle"] },
+      ],
+      capture: [{ kind: "capture", ok: true, capture: CAPTURE, preview: null }],
+      clip: [{ kind: "clip", ok: true, status: "created", bookmarked: true }],
+    });
+    applyIntent({ kind: "lane", lane: "huddle" });
+    await flush();
+    clickCapture(panel);
+    await flush();
+    expect(sent.filter((k) => k === "resolve")).toHaveLength(2);
+    expect(shadow()?.querySelector('[data-lane="huddle"]')).toBeNull();
   });
 
   // FIX 3 (review round 1): `ClipResponse`'s `queued` rides on the `ok:
@@ -2033,8 +2127,8 @@ describe("panel-in-page agent lanes", () => {
 
   /**
    * The other half of the pair above: an AMBIGUOUS answer offers no lanes until
-   * the user picks a candidate — and both lanes the moment they do (ROADMAP
-   * C2.5).
+   * the user picks a candidate — and both lanes the moment they do (C2.5;
+   * architecture.md, "Lanes that take an input").
    *
    * Before the pick there is nothing to ask about. After it there is, and the
    * picked id rides along on `agent-run` so `resolveForAgent` can honour it
@@ -2063,6 +2157,11 @@ describe("panel-in-page agent lanes", () => {
       }
       if (kind === "related") {
         return { kind: "related", ok: true, items: [] };
+      }
+      // The ask section (Phase 1.1) asks for this page's latest run on every
+      // header arm — the ambiguous one included. It runs nothing.
+      if (kind === "brief-panel-latest") {
+        return { run: null };
       }
       sent.push(String(kind));
       throw new Error(`ambiguous panel must not send ${String(kind)}`);
@@ -2391,6 +2490,10 @@ describe("panel-in-page agent lanes", () => {
         }
         if (kind === "related") {
           return { kind: "related", ok: true, items: [] };
+        }
+        // The ask section's one mount-time read (Phase 1.1) — not lane traffic.
+        if (kind === "brief-panel-latest") {
+          return { run: null };
         }
         sent.push(String(kind));
         if (kind === "agent-run") {
@@ -3053,14 +3156,14 @@ describe("the deploy-readiness section", () => {
     return root;
   }
 
-  it("mounts under a recognised PR and asks about the item the header names", async () => {
+  it("mounts under a recognised PR and asks with the resolved item's branch", async () => {
     const asked: Array<Record<string, unknown>> = [];
     const root = await mountWithDeploy(
       {
         kind: "resolve",
         ok: true,
         recognition: PR,
-        outcome: { kind: "found", matchKind: "exact", item: ITEM },
+        outcome: { kind: "found", matchKind: "exact", item: { ...ITEM, branch: "feat/x" } },
       },
       asked,
     );
@@ -3076,12 +3179,36 @@ describe("the deploy-readiness section", () => {
         product: "github",
         origin: "https://github.com",
         scope: "acme/web",
-        itemId: "github:acme/web#482",
+        targetRef: "feat/x",
       },
     ]);
   });
 
-  it("asks with no item id at all when the page is not indexed", async () => {
+  // A gateway older than v10.13.0 resolves the item but sends no branch: the
+  // worker then falls back to the binding's default branch.
+  it("asks with no targetRef when the resolved item carries no branch", async () => {
+    const asked: Array<Record<string, unknown>> = [];
+    await mountWithDeploy(
+      {
+        kind: "resolve",
+        ok: true,
+        recognition: PR,
+        outcome: { kind: "found", matchKind: "exact", item: ITEM },
+      },
+      asked,
+    );
+    await vi.waitFor(() => {
+      expect(asked).toHaveLength(1);
+    });
+    expect(asked[0]).toEqual({
+      kind: "deploy-preflight",
+      product: "github",
+      origin: "https://github.com",
+      scope: "acme/web",
+    });
+  });
+
+  it("asks with no targetRef at all when the page is not indexed", async () => {
     const asked: Array<Record<string, unknown>> = [];
     await mountWithDeploy(
       {
@@ -3315,17 +3442,17 @@ describe("following a client-side navigation", () => {
     expect(notice(root)?.textContent).toContain("acme/web #482");
   });
 
-  // A host removed by the self-toggle's fallback (no `__nimbusClose` to call)
-  // skips `stopAgentPolls`, so the 2 Hz interval must notice the detached body
-  // and stop ITSELF rather than ticking forever with nothing to paint into.
+  // A host removed by anything but its own teardown — a page script detaching
+  // it, say — skips `stopAgentPolls`, so the 2 Hz interval must notice the
+  // detached body and stop ITSELF rather than ticking forever with nothing to
+  // paint into.
   it("a host removed without its own teardown stops its navigation interval", async () => {
     await mountWatching({ "/pull/482": PR482 });
-    const el = host() as (HTMLElement & { __nimbusClose?: (() => void) | undefined }) | null;
+    const el = host();
     if (el === null) throw new Error("panel host not found");
-    el.__nimbusClose = undefined;
     harness.sendMessage.mockClear();
 
-    await loadPanel(); // re-injection: the fallback removes the stale host
+    el.remove();
     expect(host()).toBeNull();
     expect(vi.getTimerCount()).toBe(1); // the orphaned panel's interval, still armed
 
@@ -3347,8 +3474,8 @@ describe("following a client-side navigation", () => {
   // differs) must not repaint at all — only an actual flip may.
   it("paints on a navAway flip, and only on a flip", async () => {
     const root = await mountWatching({ "/pull/482": PR482, "/pull/517": PR517 });
-    const body = root.querySelector<HTMLElement>(".nimbus-related__body");
-    if (body === null) throw new Error("panel body not found");
+    const body = root.querySelector<HTMLElement>(".nimbus-related__shell");
+    if (body === null) throw new Error("panel shell host not found");
     const replaceChildren = vi.spyOn(body, "replaceChildren");
     replaceChildren.mockClear(); // drop the mount-time paints; count only from here
 
@@ -4676,6 +4803,7 @@ describe("panel intents", () => {
   interface Answers {
     readonly resolve?: (m: Msg) => unknown;
     readonly agentRun?: (m: Msg) => unknown;
+    readonly agentState?: (m: Msg) => unknown;
     readonly recognise?: (m: Msg) => unknown;
   }
 
@@ -4711,6 +4839,11 @@ describe("panel intents", () => {
           return { kind: "deploy-preflight", ok: false, reason: "unreachable" };
         case "recognise":
           return (answers.recognise ?? recogniseByUrl)(m);
+        case "agent-state":
+          if (answers.agentState !== undefined) {
+            return answers.agentState(m);
+          }
+          return { kind: "agent-state", lane: m["lane"], state: { kind: "collapsed" } };
         default:
           return { kind: "agent-state", lane: m["lane"], state: { kind: "collapsed" } };
       }
@@ -5045,6 +5178,473 @@ describe("panel intents", () => {
     expect(ofKind(sent, "related").at(-1)?.["selection"]).not.toBe("blast radius");
   });
 
+  describe("Is this resource still used?", () => {
+    const REF = "arn:aws:s3:::legacy";
+    const CANT = "Nimbus can't answer “still used?” here";
+    const OFFERING = (lanes: readonly string[]) => ({
+      kind: "resolve",
+      ok: true,
+      recognition: { ok: false, reason: "unknown-host" },
+      outcome: { kind: "not-indexed", fetchable: false },
+      offeredLanes: lanes,
+    });
+    const janitor = (root: ShadowRoot | null): HTMLDetailsElement | null =>
+      root?.querySelector<HTMLDetailsElement>('details[data-lane="janitor"]') ?? null;
+    const stillUsed = (text: string) => ({ kind: "selection", text, intent: "still-used" });
+    const runs = (sent: Msg[]) => ofKind(sent, "agent-run");
+    /** A typed janitor answer naming one teammate — the janitor's prose is never shown. */
+    const toldBy = (who: string) => ({
+      kind: "done",
+      brief: "",
+      findings: {
+        kind: "janitor",
+        query: { idleDays: 30 },
+        idle: false,
+        proposalSuppressed: false,
+        peersClear: 0,
+        peersTouched: [{ who, lastSeenDaysAgo: 2 }],
+      },
+    });
+
+    beforeEach(() => {
+      window.history.pushState({}, "", "/console/s3");
+    });
+
+    it("waits for the header, then asks once with the ref", async () => {
+      const held = heldResolve(OFFERING(["glossary", "janitor"]));
+      const sent = script({ resolve: held.resolve });
+      await loadPanel();
+      applyIntent(stillUsed(REF));
+      await flush();
+      expect(runs(sent)).toHaveLength(0);
+      held.release();
+      await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+      await flush();
+      expect(runs(sent)).toHaveLength(1);
+      expect(runs(sent)[0]).toMatchObject({ lane: "janitor", resourceRef: REF });
+      expect(runs(sent)[0]).not.toHaveProperty("term");
+      expect(janitor(shadow())?.open).toBe(true);
+      expect(janitor(shadow())?.querySelector("summary")?.textContent).toContain(
+        `Is “${REF}” still used?`,
+      );
+      expect(focusedLane()).toBe("janitor");
+    });
+
+    // A fresh mount snapshots the live selection as a term; asking "still used?"
+    // about that same selection must not leave a Definition lane beside it.
+    it("shows no glossary lane for the same live selection", async () => {
+      const sel = vi.spyOn(window, "getSelection").mockReturnValue({
+        toString: () => REF,
+      } as unknown as Selection);
+      script({ resolve: () => OFFERING(["glossary", "janitor"]) });
+      await loadPanel();
+      sel.mockRestore();
+      applyIntent(stillUsed(REF));
+      await vi.waitFor(() => expect(janitor(shadow())).not.toBeNull());
+      expect(shadow()?.querySelector('[data-lane="glossary"]')).toBeNull();
+    });
+
+    it("says it can't answer when the roster does not offer it, and sends nothing", async () => {
+      const sent = script({ resolve: () => OFFERING(["glossary"]) });
+      const root = await settled();
+      applyIntent(stillUsed(REF));
+      await flush();
+      expect(runs(sent)).toHaveLength(0);
+      expect(janitor(root)).toBeNull();
+      expect(shadow()?.textContent).toContain(CANT);
+      // Focus lands on the line itself, so a screen reader reads it out.
+      expect(shadow()?.activeElement?.classList.contains("nimbus-panel__notice")).toBe(true);
+    });
+
+    // Another lane's poll repaints the panel while the notice holds focus: the
+    // repaint replaces the notice, and focus must follow it, not fall out of the panel.
+    it("keeps focus on the notice across another lane's repaint", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const sent = script({
+          resolve: () => OFFERING(["glossary"]),
+          agentRun: () => ({
+            kind: "agent-state",
+            lane: "glossary",
+            state: { kind: "running", runId: "rg" },
+          }),
+          agentState: () => ({
+            kind: "agent-state",
+            lane: "glossary",
+            state: { kind: "running", runId: "rg" },
+          }),
+        });
+        await settled();
+        applyIntent({ kind: "selection", text: "canary", intent: "define" });
+        await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+        applyIntent(stillUsed(REF));
+        await flush();
+        expect(shadow()?.activeElement?.classList.contains("nimbus-panel__notice")).toBe(true);
+        const polls = ofKind(sent, "agent-state").length;
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(ofKind(sent, "agent-state").length).toBeGreaterThan(polls);
+        expect(shadow()?.activeElement?.classList.contains("nimbus-panel__notice")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // The gateway's prose is CLI copy ("Consider cleanup."); with no typed answer
+    // the lane says where to read one instead.
+    it("never shows the gateway's cleanup prose when the typed answer is missing", async () => {
+      const sent = script({
+        resolve: () => OFFERING(["janitor"]),
+        agentRun: () => ({
+          kind: "agent-state",
+          lane: "janitor",
+          state: { kind: "done", brief: "Idle ≥ 30d across 1 peer(s). Consider cleanup." },
+        }),
+      });
+      await settled();
+      applyIntent(stillUsed(REF));
+      await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+      await flush();
+      expect(janitor(shadow())?.textContent).not.toContain("Consider cleanup");
+      expect(janitor(shadow())?.textContent).toContain("can't show");
+    });
+
+    // A snapshot term on a fresh mount, and the still-used gesture arriving while
+    // the header still loads: no Definition lane may flash up meanwhile.
+    it("shows no glossary lane while the header loads either", async () => {
+      const sel = vi.spyOn(window, "getSelection").mockReturnValue({
+        toString: () => REF,
+      } as unknown as Selection);
+      const held = heldResolve(OFFERING(["glossary", "janitor"]));
+      script({ resolve: held.resolve });
+      await loadPanel();
+      sel.mockRestore();
+      applyIntent(stillUsed(REF));
+      await flush();
+      expect(shadow()?.querySelector('[data-lane="glossary"]')).toBeNull();
+      held.release();
+      await vi.waitFor(() => expect(janitor(shadow())).not.toBeNull());
+      expect(shadow()?.querySelector('[data-lane="glossary"]')).toBeNull();
+    });
+
+    // A poll for ref A is already out when the user asks about B: A's late poll
+    // answer must not land on B's lane.
+    it("drops a poll answer for a ref that moved on while it was in flight", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        let releasePoll: (v: unknown) => void = () => undefined;
+        const sent = script({
+          resolve: () => OFFERING(["janitor"]),
+          agentRun: (m) => ({
+            kind: "agent-state",
+            lane: "janitor",
+            state: { kind: "running", runId: `run-${String(m["resourceRef"])}` },
+          }),
+          agentState: (m) =>
+            m["resourceRef"] === "i-0aaa111"
+              ? new Promise((r) => {
+                  releasePoll = r;
+                })
+              : {
+                  kind: "agent-state",
+                  lane: "janitor",
+                  state: { kind: "running", runId: "run-B" },
+                },
+        });
+        await settled();
+        applyIntent(stillUsed("i-0aaa111"));
+        await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+        await vi.waitFor(async () => {
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(ofKind(sent, "agent-state").some((m) => m["resourceRef"] === "i-0aaa111")).toBe(
+            true,
+          );
+        });
+        applyIntent(stillUsed("i-0bbb222"));
+        await vi.waitFor(() => expect(runs(sent)).toHaveLength(2));
+        releasePoll({ kind: "agent-state", lane: "janitor", state: toldBy("LATE A") });
+        await flush();
+        await flush();
+        const lane = janitor(shadow());
+        expect(lane?.querySelector("summary")?.textContent).toContain("i-0bbb222");
+        expect(lane?.textContent).not.toContain("LATE A");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ["the roster could not be read", () => ({ ...OFFERING([]), offeredLanes: undefined })],
+      [
+        "the browser is not paired",
+        () => ({ kind: "resolve", ok: false, recognition: PR, reason: "not_paired" }),
+      ],
+    ])("says so too when %s", async (_label, answer) => {
+      const sent = script({ resolve: answer });
+      await settled();
+      applyIntent(stillUsed(REF));
+      await flush();
+      expect(runs(sent)).toHaveLength(0);
+      expect(shadow()?.textContent).toContain(CANT);
+    });
+
+    it("renders the refusal for something that isn't an id, and sends nothing", async () => {
+      const sent = script({ resolve: () => OFFERING(["janitor"]) });
+      await settled();
+      applyIntent(stillUsed("my bucket"));
+      await vi.waitFor(() => expect(janitor(shadow())).not.toBeNull());
+      expect(runs(sent)).toHaveLength(0);
+      expect(janitor(shadow())?.textContent).toContain("That isn't a resource id");
+    });
+
+    it("re-asking the same answered ref expands it without a second run", async () => {
+      const sent = script({ resolve: () => OFFERING(["janitor"]) });
+      await settled();
+      applyIntent(stillUsed(REF));
+      await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+      await flush();
+      applyIntent(stillUsed(REF));
+      await flush();
+      expect(runs(sent)).toHaveLength(1);
+    });
+
+    // The run for ref A is still out when the user asks about ref B: A's answer
+    // must never paint under B's title, and B gets its own run.
+    it("a second ref supersedes one still in flight", async () => {
+      let releaseA: (v: unknown) => void = () => undefined;
+      const sent = script({
+        resolve: () => OFFERING(["janitor"]),
+        agentRun: (m) =>
+          m["resourceRef"] === "i-0aaa111"
+            ? new Promise((r) => {
+                releaseA = r;
+              })
+            : {
+                kind: "agent-state",
+                lane: "janitor",
+                state: toldBy("Answer for B"),
+              },
+      });
+      await settled();
+      applyIntent(stillUsed("i-0aaa111"));
+      await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+      applyIntent(stillUsed("i-0bbb222"));
+      await vi.waitFor(() => expect(runs(sent)).toHaveLength(2));
+      await flush();
+      releaseA({
+        kind: "agent-state",
+        lane: "janitor",
+        state: toldBy("Answer for A"),
+      });
+      await flush();
+      await flush();
+      const lane = janitor(shadow());
+      expect(lane?.querySelector("summary")?.textContent).toContain("i-0bbb222");
+      expect(lane?.textContent).toContain("Answer for B");
+      expect(lane?.textContent).not.toContain("Answer for A");
+      expect(runs(sent).map((m) => m["resourceRef"])).toEqual(["i-0aaa111", "i-0bbb222"]);
+    });
+
+    // A running, polling ref A, then an invalid selection B: no poll may go out
+    // without a ref (the worker would answer no_resource), and A's loop stops.
+    it("a refused ref stops the previous ref's polling", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const sent = script({
+          resolve: () => OFFERING(["janitor"]),
+          agentRun: () => ({
+            kind: "agent-state",
+            lane: "janitor",
+            state: { kind: "running", runId: "rA" },
+          }),
+        });
+        await settled();
+        applyIntent(stillUsed("i-0aaa111"));
+        await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+        await flush();
+        applyIntent(stillUsed("my bucket"));
+        await flush();
+        const before = ofKind(sent, "agent-state").length;
+        await vi.advanceTimersByTimeAsync(10_000);
+        const polls = ofKind(sent, "agent-state")
+          .slice(before)
+          .filter((m) => m["lane"] === "janitor");
+        expect(polls).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // A definition the user ASKED for is not a mount snapshot: still-used must not
+    // wipe it, and must never leave its poll asking with no term.
+    it("keeps a definition the user asked for, and its poll keeps its term", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const sent = script({
+          resolve: () => OFFERING(["glossary", "janitor"]),
+          agentRun: (m) => ({
+            kind: "agent-state",
+            lane: m["lane"],
+            state: { kind: "running", runId: `r-${String(m["lane"])}` },
+          }),
+        });
+        await settled();
+        applyIntent({ kind: "selection", text: "canary", intent: "define" });
+        await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+        applyIntent(stillUsed(REF));
+        await vi.waitFor(() => expect(runs(sent)).toHaveLength(2));
+        await vi.advanceTimersByTimeAsync(5_000);
+        const glossaryPolls = ofKind(sent, "agent-state").filter((m) => m["lane"] === "glossary");
+        expect(glossaryPolls.length).toBeGreaterThan(0);
+        expect(glossaryPolls.every((m) => m["term"] === "canary")).toBe(true);
+        expect(shadow()?.querySelector('[data-lane="glossary"]')).not.toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // Superseded while the header loads: the withdrawn ask must not surface later.
+    it("a still-used superseded before the header lands leaves no janitor lane", async () => {
+      const held = heldResolve(OFFERING(["glossary", "janitor"]));
+      const sent = script({ resolve: held.resolve });
+      await loadPanel();
+      applyIntent(stillUsed(REF));
+      applyIntent({ kind: "selection", text: "canary", intent: "related" });
+      held.release();
+      await vi.waitFor(() => expect(headerText()).not.toContain("Checking Nimbus"));
+      await flush();
+      expect(janitor(shadow())).toBeNull();
+      expect(runs(sent).filter((m) => m["lane"] === "janitor")).toHaveLength(0);
+    });
+
+    // A → B → A: the first A's late answer must not land on the second A's lane —
+    // a sequence, not a ref comparison, is what guarantees that.
+    it("asking A, then B, then A again ignores the first A's late answer", async () => {
+      const releases: Array<(v: unknown) => void> = [];
+      const sent = script({
+        resolve: () => OFFERING(["janitor"]),
+        agentRun: () =>
+          new Promise((r) => {
+            releases.push(r);
+          }),
+      });
+      await settled();
+      applyIntent(stillUsed("i-0aaa111"));
+      await vi.waitFor(() => expect(runs(sent)).toHaveLength(1));
+      applyIntent(stillUsed("i-0bbb222"));
+      await vi.waitFor(() => expect(runs(sent)).toHaveLength(2));
+      applyIntent(stillUsed("i-0aaa111"));
+      await vi.waitFor(() => expect(runs(sent)).toHaveLength(3));
+      releases[0]?.({
+        kind: "agent-state",
+        lane: "janitor",
+        state: toldBy("FIRST A"),
+      });
+      await flush();
+      await flush();
+      expect(janitor(shadow())?.textContent).not.toContain("FIRST A");
+      releases[2]?.({
+        kind: "agent-state",
+        lane: "janitor",
+        state: toldBy("SECOND A"),
+      });
+      await flush();
+      await flush();
+      expect(janitor(shadow())?.textContent).toContain("SECOND A");
+    });
+
+    it("a single-page-app navigation clears it", async () => {
+      window.history.pushState({}, "", "/acme/web/pull/482");
+      const sent = script({ resolve: () => ({ ...FOUND, offeredLanes: ["why", "janitor"] }) });
+      await settled();
+      applyIntent(stillUsed(REF));
+      await vi.waitFor(() => expect(janitor(shadow())).not.toBeNull());
+      window.history.pushState({}, "", "/acme/web/pull/517");
+      applyIntent({ kind: "lane", lane: "why" });
+      await vi.waitFor(() => expect(ofKind(sent, "resolve")).toHaveLength(2));
+      await flush();
+      expect(janitor(shadow())).toBeNull();
+    });
+  });
+
+  describe("a summoned lane", () => {
+    const UNRECOGNISED_OFFERING = (lanes: readonly string[]) => ({
+      ...UNRECOGNISED,
+      outcome: { kind: "not-indexed", fetchable: false },
+      offeredLanes: lanes,
+    });
+    const huddle = (root: ShadowRoot): HTMLDetailsElement | null =>
+      root.querySelector<HTMLDetailsElement>('details[data-lane="huddle"]');
+
+    it("is not rendered until summoned", async () => {
+      window.history.pushState({}, "", "/wiki/runbooks");
+      script({ resolve: () => UNRECOGNISED_OFFERING(["glossary", "huddle"]) });
+      const root = await settled();
+      expect(huddle(root)).toBeNull();
+    });
+
+    it("on a page no recogniser knows: summoning expands it and asks once", async () => {
+      window.history.pushState({}, "", "/wiki/runbooks");
+      const sent = script({ resolve: () => UNRECOGNISED_OFFERING(["glossary", "huddle"]) });
+      const root = await settled();
+      applyIntent({ kind: "lane", lane: "huddle" });
+      await vi.waitFor(() => expect(ofKind(sent, "agent-run")).toHaveLength(1));
+      expect(ofKind(sent, "agent-run")[0]).toMatchObject({ lane: "huddle" });
+      expect(ofKind(sent, "agent-run")[0]).not.toHaveProperty("itemId");
+      expect(huddle(root)?.open).toBe(true);
+      expect(huddle(root)?.querySelector("summary")?.textContent).toContain(
+        "What has my team been doing?",
+      );
+      expect(focusedLane()).toBe("huddle");
+    });
+
+    it("a gateway that does not offer it: summoning runs nothing", async () => {
+      window.history.pushState({}, "", "/wiki/runbooks");
+      const sent = script({ resolve: () => UNRECOGNISED_OFFERING(["glossary"]) });
+      const root = await settled();
+      applyIntent({ kind: "lane", lane: "huddle" });
+      await flush();
+      expect(ofKind(sent, "agent-run")).toHaveLength(0);
+      expect(huddle(root)).toBeNull();
+    });
+
+    // The guard on the other side of the same rule: a PAGE lane is never summoned.
+    it("a page lane intent on an unrecognised page expands nothing", async () => {
+      window.history.pushState({}, "", "/wiki/runbooks");
+      const sent = script({ resolve: () => UNRECOGNISED_OFFERING(["impact", "huddle"]) });
+      const root = await settled();
+      applyIntent({ kind: "lane", lane: "impact" });
+      await flush();
+      expect(ofKind(sent, "agent-run")).toHaveLength(0);
+      expect(root.querySelector('[data-lane="impact"]')).toBeNull();
+    });
+
+    it("a single-page-app navigation clears it, like a term", async () => {
+      const sent = script({
+        resolve: () => ({ ...FOUND, offeredLanes: ["why", "huddle"] }),
+      });
+      const root = await settled();
+      applyIntent({ kind: "lane", lane: "huddle" });
+      await vi.waitFor(() => expect(huddle(root)).not.toBeNull());
+      window.history.pushState({}, "", "/acme/web/pull/517");
+      applyIntent({ kind: "lane", lane: "why" });
+      await vi.waitFor(() => expect(ofKind(sent, "resolve")).toHaveLength(2));
+      await flush();
+      expect(huddle(shadow() as ShadowRoot)).toBeNull();
+    });
+
+    it("closing the panel forgets it", async () => {
+      window.history.pushState({}, "", "/wiki/runbooks");
+      script({ resolve: () => UNRECOGNISED_OFFERING(["huddle"]) });
+      const root = await settled();
+      applyIntent({ kind: "lane", lane: "huddle" });
+      await vi.waitFor(() => expect(huddle(root)).not.toBeNull());
+      callHook("__nimbusClose");
+      await flush();
+      const reopened = await settled();
+      expect(huddle(reopened)).toBeNull();
+    });
+  });
+
   it("teardown with a parked intent, then the resolve settling, sends nothing", async () => {
     const held = heldResolve();
     const sent = script({ resolve: held.resolve });
@@ -5191,5 +5791,472 @@ describe("panel intents", () => {
       ).toBeNull();
       held.release();
     });
+  });
+});
+
+describe("the panel body's five permanent hosts (Phase 1.1, N8.1, N8.2)", () => {
+  const PR482 = {
+    ok: true,
+    product: "github",
+    kind: "pr",
+    label: "GitHub PR",
+    ref: "acme/web #482",
+    resolveUrl: "https://github.com/acme/web/pull/482",
+    scope: "acme/web",
+    origin: "https://github.com",
+  };
+  const ISSUE = {
+    ok: true,
+    product: "github",
+    kind: "issue",
+    label: "GitHub issue",
+    ref: "acme/web #9",
+    resolveUrl: "https://github.com/acme/web/issues/9",
+  };
+  const INCIDENT = {
+    ok: true,
+    product: "pagerduty",
+    kind: "incident",
+    label: "PagerDuty incident",
+    ref: "Q1ABC23",
+    resolveUrl: "https://acme.pagerduty.com/incidents/Q1ABC23",
+    origin: "https://acme.pagerduty.com",
+  };
+  const SENTRY_ISSUE = {
+    ok: true,
+    product: "sentry",
+    kind: "issue",
+    label: "Sentry issue",
+    ref: "4711",
+    resolveUrl: "https://acme.sentry.io/issues/4711/",
+    origin: "https://acme.sentry.io",
+  };
+  const MONTECARLO_ALERT = {
+    ok: true,
+    product: "montecarlo",
+    kind: "issue",
+    label: "Monte Carlo alert",
+    ref: "f83867b6-8f25-428b-807c-08518f63384c",
+    resolveUrl: "https://getmontecarlo.com/alerts/f83867b6-8f25-428b-807c-08518f63384c",
+    origin: "https://getmontecarlo.com",
+  };
+  const TABLE: Record<string, unknown> = {
+    "/pull/482": PR482,
+    "/issues/9": ISSUE,
+    "/incidents/Q1ABC23": INCIDENT,
+    "/issues/4711": SENTRY_ISSUE,
+    "/alerts/f83867b6": MONTECARLO_ALERT,
+  };
+
+  function recognitionFor(url: string): unknown {
+    const hit = Object.entries(TABLE).find(([path]) => url.includes(path));
+    return hit?.[1] ?? { ok: false, reason: "unrecognised-path" };
+  }
+
+  let preflights = 0;
+  let prereviews = 0;
+  let incidents = 0;
+
+  async function mountOn(path: string): Promise<ShadowRoot> {
+    preflights = 0;
+    prereviews = 0;
+    incidents = 0;
+    harness.sendMessage.mockImplementation(async (message: unknown) => {
+      const m = message as { kind?: string; pageUrl?: string };
+      if (m.kind === "resolve") {
+        return {
+          kind: "resolve",
+          ok: true,
+          recognition: recognitionFor(m.pageUrl ?? ""),
+          outcome: { kind: "not-indexed", fetchable: false },
+        };
+      }
+      if (m.kind === "recognise") {
+        return { kind: "recognition", ok: true, recognition: recognitionFor(m.pageUrl ?? "") };
+      }
+      if (m.kind === "deploy-preflight") {
+        preflights += 1;
+        return { kind: "deploy-preflight", ok: false, reason: "unreachable" };
+      }
+      if (m.kind === "prereview") {
+        prereviews += 1;
+        return { kind: "prereview", ok: false, reason: "server_error" };
+      }
+      if (m.kind === "incident") {
+        incidents += 1;
+        return { kind: "incident", ok: false, reason: "server_error" };
+      }
+      return { kind: "related", ok: true, items: [] };
+    });
+    window.history.pushState({}, "", path);
+    await loadPanel();
+    await vi.waitFor(() => expect(headerText()).not.toContain("Checking Nimbus"));
+    const root = shadow();
+    if (root === null) throw new Error("panel shadow root not found");
+    return root;
+  }
+
+  function bodyOf(root: ShadowRoot): HTMLElement {
+    const body = root.querySelector<HTMLElement>(".nimbus-related__body");
+    if (body === null) throw new Error("panel body not found");
+    return body;
+  }
+
+  /** Moves the tab to `path` and clicks the notice's Re-read. */
+  async function rereadTo(root: ShadowRoot, path: string): Promise<void> {
+    window.history.pushState({}, "", path);
+    await advanceTimers(600);
+    const button = root.querySelector<HTMLButtonElement>(".nimbus-related__navaway button");
+    if (button === null) throw new Error("the navigation notice never appeared");
+    button.click();
+    await advanceTimers(0);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("keeps the same five hosts through repaints and a re-read", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    const body = bodyOf(root);
+    const hosts = [...body.children];
+    expect(hosts).toHaveLength(5);
+    expect(hosts[0]?.classList.contains("nimbus-related__shell")).toBe(true);
+
+    window.history.pushState({}, "", "/acme/web/issues/9");
+    await advanceTimers(600); // a navAway repaint
+    expect([...body.children]).toEqual(hosts);
+
+    const button = root.querySelector<HTMLButtonElement>(".nimbus-related__navaway button");
+    button?.click();
+    await advanceTimers(0);
+    expect([...body.children]).toEqual(hosts);
+  });
+
+  it("clears the deploy host off a deploy page and re-mounts it on the way back", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    const body = bodyOf(root);
+    const deployHost = body.children[1] as HTMLElement;
+    await vi.waitFor(() => expect(deployHost.textContent).not.toBe(""));
+    expect(preflights).toBe(1);
+
+    await rereadTo(root, "/acme/web/issues/9");
+    expect(body.children[1]).toBe(deployHost);
+    expect(deployHost.childNodes).toHaveLength(0);
+    expect(deployHost.className).toBe("");
+
+    await rereadTo(root, "/acme/web/pull/482");
+    await vi.waitFor(() => expect(preflights).toBe(2));
+    expect(body.children[1]).toBe(deployHost);
+    await vi.waitFor(() => expect(deployHost.textContent).not.toBe(""));
+  });
+
+  it("mounts the pre-review host on a PR, clears it elsewhere, and re-asks on the way back", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    const body = bodyOf(root);
+    const prereviewHost = body.children[2] as HTMLElement;
+    await vi.waitFor(() => expect(prereviewHost.textContent).toContain("Pre-review"));
+    expect(prereviews).toBe(1);
+
+    await rereadTo(root, "/acme/web/issues/9");
+    expect(body.children[2]).toBe(prereviewHost);
+    expect(prereviewHost.childNodes).toHaveLength(0);
+    expect(prereviews).toBe(1);
+
+    await rereadTo(root, "/acme/web/pull/482");
+    await vi.waitFor(() => expect(prereviews).toBe(2));
+    expect(body.children[2]).toBe(prereviewHost);
+  });
+
+  it("mounts the incident host on a PagerDuty incident and leaves it empty on a PR", async () => {
+    const root = await mountOn("/incidents/Q1ABC23");
+    const body = bodyOf(root);
+    const incidentHost = body.children[3] as HTMLElement;
+    await vi.waitFor(() => expect(incidentHost.textContent).toContain("Incident record"));
+    expect(incidents).toBe(1);
+    expect(prereviews).toBe(0);
+    expect((body.children[2] as HTMLElement).childNodes).toHaveLength(0);
+
+    await rereadTo(root, "/acme/web/pull/482");
+    expect(body.children[3]).toBe(incidentHost);
+    expect(incidentHost.childNodes).toHaveLength(0);
+    expect(incidents).toBe(1);
+
+    await rereadTo(root, "/incidents/Q1ABC23");
+    await vi.waitFor(() => expect(incidents).toBe(2));
+    expect(body.children[3]).toBe(incidentHost);
+  });
+
+  it("mounts the incident host on a Sentry issue, and a GitHub issue never asks (N8.7)", async () => {
+    // Both are `issue` recognitions: only the registry's `incidentRecordKind`
+    // tells them apart, so a gate on `kind` alone would fail one side.
+    const root = await mountOn("/issues/4711");
+    const body = bodyOf(root);
+    const incidentHost = body.children[3] as HTMLElement;
+    await vi.waitFor(() => expect(incidentHost.textContent).toContain("Incident record"));
+    expect(incidents).toBe(1);
+
+    await rereadTo(root, "/acme/web/issues/9");
+    expect(body.children[3]).toBe(incidentHost);
+    expect(incidentHost.childNodes).toHaveLength(0);
+    expect(incidents).toBe(1);
+  });
+
+  it("mounts the incident host on a Monte Carlo alert, and empties it off one (N8.8)", async () => {
+    const root = await mountOn("/alerts/f83867b6-8f25-428b-807c-08518f63384c");
+    const body = bodyOf(root);
+    const incidentHost = body.children[3] as HTMLElement;
+    await vi.waitFor(() => expect(incidentHost.textContent).toContain("Incident record"));
+    expect(incidents).toBe(1);
+
+    await rereadTo(root, "/settings/notifications");
+    expect(body.children[3]).toBe(incidentHost);
+    expect(incidentHost.childNodes).toHaveLength(0);
+    expect(incidents).toBe(1);
+  });
+
+  it("a PR page never asks for an incident record", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    const incidentHost = bodyOf(root).children[3] as HTMLElement;
+    await vi.waitFor(() => expect(prereviews).toBe(1));
+    expect(incidentHost.childNodes).toHaveLength(0);
+    expect(incidents).toBe(0);
+  });
+
+  it("a control in the ask host keeps its focus and value through a repaint", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    const askHost = bodyOf(root).children[4] as HTMLElement;
+    const input = document.createElement("input");
+    askHost.append(input);
+    input.value = "half a question";
+    input.focus();
+    expect(root.activeElement).toBe(input);
+
+    window.history.pushState({}, "", "/acme/web/issues/9");
+    await advanceTimers(600); // a navAway repaint
+    expect(root.querySelector(".nimbus-related__navaway")).not.toBeNull();
+    expect(input.isConnected).toBe(true);
+    expect(root.activeElement).toBe(input);
+    expect(input.value).toBe("half a question");
+  });
+
+  it("an Escape that is part of an IME composition does not close the panel", async () => {
+    await mountOn("/acme/web/pull/482");
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true }),
+    );
+    expect(host()).not.toBeNull();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(host()).toBeNull();
+  });
+});
+
+describe("Ask about this page, in the panel (Phase 1.1)", () => {
+  const PR482 = {
+    ok: true,
+    product: "github",
+    kind: "pr",
+    label: "GitHub PR",
+    ref: "acme/web #482",
+    resolveUrl: "https://github.com/acme/web/pull/482",
+  };
+  const PR517 = {
+    ...PR482,
+    ref: "acme/web #517",
+    resolveUrl: "https://github.com/acme/web/pull/517",
+  };
+
+  function recognitionFor(url: string): unknown {
+    if (url.includes("/pull/517")) return PR517;
+    if (url.includes("/pull/482")) return PR482;
+    return { ok: false, reason: "unrecognised-path" };
+  }
+
+  let sentLog: Array<Record<string, unknown>>;
+  let latest: unknown;
+  let holdResolve: Promise<void> | null;
+
+  function route(): void {
+    sentLog = [];
+    harness.sendMessage.mockImplementation(async (message: unknown) => {
+      const m = message as Record<string, unknown> & { kind?: string; pageUrl?: string };
+      sentLog.push(m);
+      if (m.kind === "resolve") {
+        if (holdResolve !== null) await holdResolve;
+        return {
+          kind: "resolve",
+          ok: true,
+          recognition: recognitionFor(m.pageUrl ?? ""),
+          outcome: { kind: "not-indexed", fetchable: false },
+        };
+      }
+      if (m.kind === "recognise") {
+        return { kind: "recognition", ok: true, recognition: recognitionFor(m.pageUrl ?? "") };
+      }
+      if (m.kind === "brief-panel-latest") return latest;
+      if (m.kind === "brief-state") {
+        return {
+          run: {
+            id: "b1",
+            question: "q",
+            declared: [{ url: m.pageUrl, title: "T" }],
+            phase: { kind: "running" },
+            expiresAtMs: Date.now() + 60_000,
+          },
+        };
+      }
+      return { kind: "related", ok: true, items: [] };
+    });
+  }
+
+  function askHost(root: ShadowRoot): HTMLElement {
+    const host = root.querySelector<HTMLElement>(".nimbus-related__body")?.children[4];
+    if (!(host instanceof HTMLElement)) throw new Error("ask host not found");
+    return host;
+  }
+
+  function sentKinds(kind: string): Array<Record<string, unknown>> {
+    return sentLog.filter((m) => m["kind"] === kind);
+  }
+
+  async function mountOn(path: string): Promise<ShadowRoot> {
+    route();
+    window.history.pushState({}, "", path);
+    await loadPanel();
+    await vi.waitFor(() => expect(headerText()).not.toContain("Checking Nimbus"));
+    const root = shadow();
+    if (root === null) throw new Error("panel shadow root not found");
+    return root;
+  }
+
+  beforeEach(() => {
+    latest = { run: null };
+    holdResolve = null;
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("appears only once the header has landed, and asks for this page's latest run", async () => {
+    let release: () => void = () => undefined;
+    holdResolve = new Promise((r) => {
+      release = r;
+    });
+    route();
+    window.history.pushState({}, "", "/acme/web/pull/482");
+    await loadPanel();
+    await advanceTimers(0);
+    const root = shadow();
+    if (root === null) throw new Error("panel shadow root not found");
+    expect(askHost(root).childNodes).toHaveLength(0);
+    release();
+    await vi.waitFor(() => expect(askHost(root).querySelector("details")).not.toBeNull());
+    expect(sentKinds("brief-panel-latest")).toEqual([
+      { kind: "brief-panel-latest", pageUrl: window.location.href },
+    ]);
+  });
+
+  it("a header that lands after the panel closed never mounts the section", async () => {
+    let release: () => void = () => undefined;
+    holdResolve = new Promise((r) => {
+      release = r;
+    });
+    route();
+    window.history.pushState({}, "", "/acme/web/pull/482");
+    await loadPanel();
+    await advanceTimers(0);
+    const root = shadow();
+    if (root === null) throw new Error("panel shadow root not found");
+    const host = askHost(root);
+    root.querySelector<HTMLButtonElement>(".nimbus-related__close")?.click();
+    release();
+    await advanceTimers(0);
+    await advanceTimers(0);
+    expect(host.childNodes).toHaveLength(0);
+    expect(sentKinds("brief-panel-latest")).toEqual([]);
+  });
+
+  it("offers the questions the pinned page earns", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    await vi.waitFor(() => expect(askHost(root).querySelector("details")).not.toBeNull());
+    const suggestions = [...askHost(root).querySelectorAll('[data-ask="suggest"]')];
+    expect(suggestions.map((s) => s.textContent)).toEqual([
+      "What does this change do?",
+      "What could this change break?",
+    ]);
+  });
+
+  it("a lane repaint keeps the textarea, its value, its focus and the open section", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    await vi.waitFor(() => expect(askHost(root).querySelector("textarea")).not.toBeNull());
+    const details = askHost(root).querySelector("details") as HTMLDetailsElement;
+    details.open = true;
+    const box = askHost(root).querySelector("textarea") as HTMLTextAreaElement;
+    box.value = "half a question";
+    box.focus();
+
+    window.history.pushState({}, "", "/acme/web/pull/517");
+    await advanceTimers(600); // a navAway repaint
+    expect(root.querySelector(".nimbus-related__navaway")).not.toBeNull();
+    expect(askHost(root).querySelector("textarea")).toBe(box);
+    expect(box.value).toBe("half a question");
+    expect(root.activeElement).toBe(box);
+    expect(details.open).toBe(true);
+  });
+
+  it("a re-read resets the section for the new page", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    await vi.waitFor(() => expect(askHost(root).querySelector("textarea")).not.toBeNull());
+    (askHost(root).querySelector("textarea") as HTMLTextAreaElement).value = "old question";
+
+    document.title = "The other PR";
+    window.history.pushState({}, "", "/acme/web/pull/517");
+    await advanceTimers(600);
+    root.querySelector<HTMLButtonElement>(".nimbus-related__navaway button")?.click();
+    await advanceTimers(0);
+    await vi.waitFor(() => expect(sentKinds("brief-panel-latest")).toHaveLength(2));
+    expect(sentKinds("brief-panel-latest")[1]?.["pageUrl"]).toContain("/pull/517");
+    const box = askHost(root).querySelector("textarea") as HTMLTextAreaElement;
+    expect(box.value).toBe("");
+    expect(askHost(root).querySelector('[data-ask="preview"]')?.textContent).toContain(
+      "The other PR",
+    );
+  });
+
+  it("closing the panel stops the ask poll", async () => {
+    latest = {
+      run: {
+        id: "b1",
+        question: "q",
+        declared: [{ url: "x", title: "T" }],
+        phase: { kind: "running" },
+        expiresAtMs: Date.now() + 60_000,
+      },
+    };
+    const root = await mountOn("/acme/web/pull/482");
+    await vi.waitFor(() => expect(askHost(root).textContent).toContain("writing the answer"));
+    await advanceTimers(1_000);
+    expect(sentKinds("brief-state").length).toBeGreaterThan(0);
+    root.querySelector<HTMLButtonElement>(".nimbus-related__close")?.click();
+    const polls = sentKinds("brief-state").length;
+    await advanceTimers(5_000);
+    expect(sentKinds("brief-state")).toHaveLength(polls);
+  });
+
+  it("a key typed into the question never reaches the page", async () => {
+    const root = await mountOn("/acme/web/pull/482");
+    await vi.waitFor(() => expect(askHost(root).querySelector("textarea")).not.toBeNull());
+    const seen: string[] = [];
+    const onKey = (e: KeyboardEvent) => seen.push(e.key);
+    document.addEventListener("keydown", onKey);
+    askHost(root)
+      .querySelector("textarea")
+      ?.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true, composed: true }));
+    document.removeEventListener("keydown", onKey);
+    expect(seen).toEqual([]);
   });
 });

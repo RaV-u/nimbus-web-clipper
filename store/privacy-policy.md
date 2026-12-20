@@ -1,6 +1,6 @@
 # Privacy Policy — Nimbus Companion
 
-_Last updated: 2026-10-03_
+_Last updated: 2026-12-15_
 
 Nimbus Companion is a local-first browser extension. It does not collect,
 transmit, sell, or share any personal data, and it contains no analytics or
@@ -18,6 +18,15 @@ Nimbus gateway running on your own
 machine at `127.0.0.1` (loopback). **That is
 the only network destination the extension ever contacts.** Every request it
 makes goes there; it has no code path that sends anything anywhere else.
+
+When you clip a PDF, the extension sends the PDF's address, the tab's title, your
+tags and the time to your gateway, and **your gateway** downloads the PDF from its
+site and saves the text. When the gateway can't get the PDF's text — for example,
+the PDF needs a sign-in, is a scan or is too large, or your gateway isn't set up to
+download it — the extension sends your gateway an ordinary bookmark clip of that
+address, title and your tags instead. The download is
+the gateway's request, made from your machine under your gateway's own settings;
+the extension itself still contacts only your gateway.
 
 The extension declares host access to `http://127.0.0.1` and `http://localhost`
 only. It separately declares *optional* page-access patterns (`http://*/*`,
@@ -53,11 +62,17 @@ shared.
   are working (each one's state and when it last synced) is cached too, and
   reused for one minute; it stays stored until the next report replaces it, and
   unpairing does not remove it.
+- **Tags you recently used.** The last 50 tags you sent from the popup, so it
+  can suggest them. Kept until you click *Forget tag history* in Options;
+  unpairing keeps them. A tag is remembered once its clip was saved to your
+  gateway or queued to retry (a queued clip that is later dropped keeps its tags
+  here); the list itself never leaves the browser.
 - **A local disclosure log.** One row per research brief you ran — when, the
   question, how many sources, and which model answered — so you can see what was
   asked on your behalf. You can clear it from the Options page.
 - **Your settings.** The sites you configured for recognition, which of them may
-  show the ambient cue, your preview / index-search preferences, and the
+  show the ambient cue, your preview / index-search preferences, your remembered capture shape (Readable or Full
+  page), and the
   repositories you have bound to a Nimbus service for the deploy-readiness
   check, and your last-chosen range on the delivery metrics page.
 

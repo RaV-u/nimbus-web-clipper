@@ -57,7 +57,92 @@ describe("runCapture", () => {
       readableFound: true,
     };
     installChromeStub({ executeResults: [{ result: capture }] });
-    expect(await runCapture(7, "article")).toEqual(capture);
+    // The worker attaches the shape it REQUESTED — readable by default.
+    expect(await runCapture(7, "article")).toEqual({ ...capture, shape: "readable" });
+  });
+  test("an article capture passes the shape to the page and attaches it to the result", async () => {
+    const capture = {
+      url: "https://ex.com/p",
+      title: "P",
+      mode: "article",
+      body: "b",
+      readableFound: true,
+    };
+    const { executeCalls } = installChromeStub({ executeResults: [{ result: capture }] });
+    expect(await runCapture(7, "article", "full")).toEqual({ ...capture, shape: "full" });
+    expect((executeCalls[1] as { args?: unknown[] }).args).toEqual([
+      "article",
+      "full",
+      { interactive: true },
+    ]);
+  });
+  test("a page-returned shape is overwritten on article by the shape the worker asked for", async () => {
+    const capture = {
+      url: "https://ex.com/p",
+      title: "P",
+      mode: "article",
+      body: "b",
+      readableFound: true,
+      shape: "full",
+    };
+    installChromeStub({ executeResults: [{ result: capture }] });
+    expect((await runCapture(7, "article", "readable")).shape).toBe("readable");
+  });
+  test("a selection capture passes only the mode and carries no shape, even one the page set", async () => {
+    const capture = {
+      url: "https://ex.com/p",
+      title: "P",
+      mode: "selection",
+      body: "b",
+      readableFound: true,
+      shape: "full",
+    };
+    const { executeCalls } = installChromeStub({ executeResults: [{ result: capture }] });
+    const out = await runCapture(7, "selection", "full");
+    expect("shape" in out).toBe(false);
+    expect((executeCalls[1] as { args?: unknown[] }).args).toEqual(["selection"]);
+  });
+  test("a non-interactive article capture hands the page interactive: false", async () => {
+    const capture = {
+      url: "https://ex.com/p",
+      title: "P",
+      mode: "article",
+      body: "b",
+      readableFound: true,
+    };
+    const { executeCalls } = installChromeStub({ executeResults: [{ result: capture }] });
+    await runCapture(7, "article", "readable", { interactive: false });
+    expect((executeCalls[1] as { args?: unknown[] }).args).toEqual([
+      "article",
+      "readable",
+      { interactive: false },
+    ]);
+  });
+  test("a transcript marker survives on article and is dropped on selection", async () => {
+    const capture = {
+      url: "https://ex.com/p",
+      title: "P",
+      mode: "article",
+      body: "b",
+      readableFound: true,
+      transcript: "youtube",
+    };
+    installChromeStub({ executeResults: [{ result: capture }] });
+    expect((await runCapture(7, "article")).transcript).toBe("youtube");
+    installChromeStub({ executeResults: [{ result: { ...capture, mode: "selection" } }] });
+    expect("transcript" in (await runCapture(7, "selection"))).toBe(false);
+  });
+  test("throws when the page returns a shape outside the closed set", async () => {
+    const capture = {
+      url: "https://ex.com/p",
+      title: "P",
+      mode: "article",
+      body: "b",
+      readableFound: true,
+      shape: "everything",
+    };
+    installChromeStub({ executeResults: [{ result: capture }] });
+    await expect(runCapture(7, "article")).rejects.toThrow("capture failed");
   });
   test("throws when the injected result is not a CaptureResult", async () => {
     installChromeStub({ executeResults: [{ result: undefined }] });
@@ -284,7 +369,7 @@ describe("getAllCommands", () => {
           {
             name: "show_related",
             description: "Show related items in Nimbus",
-            shortcut: "Alt+Shift+R",
+            shortcut: "Alt+Shift+O",
           },
           { name: "clip-page", description: "Clip the current page to Nimbus", shortcut: "" },
         ]),
@@ -293,7 +378,7 @@ describe("getAllCommands", () => {
       {
         name: "show_related",
         description: "Show related items in Nimbus",
-        shortcut: "Alt+Shift+R",
+        shortcut: "Alt+Shift+O",
       },
       { name: "clip-page", description: "Clip the current page to Nimbus", shortcut: "" },
     ]);

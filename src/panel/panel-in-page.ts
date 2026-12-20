@@ -3,7 +3,9 @@
 // panel. Mounts a Shadow-DOM overlay (inlined styles — no web_accessible_resources),
 // reads the page context, asks the SW for related items, and renders them.
 import { sendMessage } from "../browser/runtime.ts";
+import { pageQuestions } from "../shared/brief.ts";
 import { declaredCanonicalHref, resolveCanonical } from "../shared/canonical.ts";
+import { fallbackSavedInPanel } from "../shared/fallback-wording.ts";
 import {
   type ClipResponse,
   type ExtensionRequest,
@@ -23,7 +25,8 @@ import {
   samePage,
 } from "../shared/panel-host.ts";
 import type { ClipPreview } from "../shared/preview.ts";
-import { sameItem, surfaceLine } from "../shared/recognise/index.ts";
+import { hasIncidentRecord, sameItem, surfaceLine } from "../shared/recognise/index.ts";
+import { transcriptSavedInPanel } from "../shared/transcript-wording.ts";
 import {
   AGENT_LANES,
   type AgentLane,
@@ -31,21 +34,33 @@ import {
   type CaptureResult,
   type FetchTarget,
   type FileResolution,
+  LANE_RULES,
   type LaneState,
   type Product,
   type Recognition,
   type RelatedHit,
   type ResolveCandidate,
 } from "../shared/types.ts";
+import { ASK_CSS } from "./ask/ask-css.ts";
+import { createAskSection } from "./ask/ask-section.ts";
 import { DEPLOY_CSS } from "./deploy/deploy-css.ts";
-import { deployBelongsOnSurface, mountDeploySection, type Send } from "./deploy/deploy-section.ts";
+import {
+  deployBelongsOnSurface,
+  mountDeploySection,
+  type Send,
+  unmountDeploySection,
+} from "./deploy/deploy-section.ts";
 import { FINDINGS_CSS } from "./findings/findings-css.ts";
 import { headerFrom, laneInputsFrom } from "./header-state.ts";
+import { INCIDENT_CSS } from "./incident/incident-css.ts";
+import { mountIncidentSection, unmountIncidentSection } from "./incident/incident-section.ts";
 import {
   type LaneContext,
   laneCanRun,
   laneContextFrom,
   laneRequestInput,
+  type ResourceState,
+  resourceStateFrom,
   showsRelated,
   type TermState,
   termStateFrom,
@@ -59,6 +74,8 @@ import {
   renderLaneBody,
   renderShell,
 } from "./panel-view.ts";
+import { PREREVIEW_CSS } from "./prereview/prereview-css.ts";
+import { mountPrereviewSection, unmountPrereviewSection } from "./prereview/prereview-section.ts";
 
 const HOST_ID = PANEL_HOST_ID;
 
@@ -300,6 +317,9 @@ const STYLES = `
 .nimbus-related__fetch-cancel { background: var(--nimbus-border); color: var(--nimbus-fg); }
 ${FINDINGS_CSS}
 ${DEPLOY_CSS}
+${PREREVIEW_CSS}
+${INCIDENT_CSS}
+${ASK_CSS}
 `;
 
 interface NimbusHost extends HTMLElement {
@@ -319,12 +339,17 @@ interface NimbusHost extends HTMLElement {
   [PANEL_STATE_HOOK]?: () => PanelHostState;
 }
 
+/** What the panel says when "still used?" cannot be asked here (architecture.md, "Resource lanes"). */
+const CANT_ANSWER_STILL_USED =
+  "Nimbus can't answer “still used?” here — pair this browser with your gateway, or check that your gateway offers it.";
+
 /**
  * Where an intent other than a lane or a selection lands focus, inside the
  * panel body. A `Record`, so a new `PanelIntent` arm without a target is a type
  * error here rather than an intent that silently focuses nothing. Each falls
  * back to the panel's heading when its target is not on screen.
  */
+
 const INTENT_FOCUS: Record<Exclude<PanelIntent["kind"], "selection" | "lane">, string> = {
   deploy: ".nimbus-deploy__title",
   related: laneTitleSelector("related"),
@@ -423,6 +448,17 @@ function fetchOutcomeHeader(res: unknown, surface: string, product: Product): He
   return { kind: "fetch-blocked", surface, product, reason: "unfetchable", scopeGap: null };
 }
 
+/** The Save line: a transcript or a fallback names what was saved; else "a copy". */
+function savedInPanel(capture: CaptureResult): string {
+  if (capture.transcript !== undefined) {
+    return transcriptSavedInPanel(capture.title);
+  }
+  if (capture.fallback !== undefined) {
+    return fallbackSavedInPanel(capture.fallback, capture.title);
+  }
+  return `Saved a copy of “${capture.title}” to Nimbus.`;
+}
+
 /**
  * The line a QUEUED clip gets — busy versus offline.
  *
@@ -481,19 +517,39 @@ function createPanel(
   loadHeader: () => Promise<void>;
   loadRelated: (selection?: string) => Promise<void>;
   stopPolling: () => void;
+  stopAsk: () => void;
   checkNavigation: () => Promise<void>;
   applySelection: (text: string, intent: PanelSelection["intent"] | null) => void;
   applyIntent: (intent: PanelIntent) => void;
   state: () => PanelHostState;
 } {
   let header: HeaderState = { kind: "loading" };
-  /** The deploy-readiness section's own host, created once per panel mount and
-   *  re-appended (never re-created) on every repaint — `mountDeploySection`
-   *  keys its idempotency off this element's identity, so a fresh one each
-   *  paint would re-ask on every tick. Bare here on purpose: the section
-   *  classes and fills it (`.nimbus-deploy-section`, deploy-section.ts), so its
-   *  title and insets live beside its own CSS rather than here. */
+  /**
+   * The body is FIVE permanent hosts, appended once here and never moved:
+   * `shellHost` (the header and lanes — the only one `paint()` rebuilds),
+   * `deployHost`, `prereviewHost` (N8.1), `incidentHost` (N8.2) and `askHost`
+   * (Phase 1.1). A repaint replaces the shell's
+   * children and nothing else, so the deploy section and the ask section stay
+   * connected — a half-typed question keeps its value, focus and IME
+   * composition through every lane poll.
+   *
+   * `deployHost` is created once per panel mount — `mountDeploySection` keys
+   * its idempotency off this element's identity, so a fresh one each paint
+   * would re-ask on every tick. Bare here on purpose: the section classes and
+   * fills it (`.nimbus-deploy-section`, deploy-section.ts), so its title and
+   * insets live beside its own CSS rather than here. Off a deploy surface it is
+   * emptied with `unmountDeploySection`, never removed. `prereviewHost` is
+   * the same arrangement for prereview-section.ts, on pull-request pages only,
+   * and `incidentHost` for incident-section.ts, on the pages `hasIncidentRecord`
+   * admits (a PagerDuty incident, a Sentry issue, a Monte Carlo alert) only.
+   */
+  const shellHost = document.createElement("div");
+  shellHost.className = "nimbus-related__shell";
   const deployHost = document.createElement("div");
+  const prereviewHost = document.createElement("div");
+  const incidentHost = document.createElement("div");
+  const askHost = document.createElement("div");
+  body.append(shellHost, deployHost, prereviewHost, incidentHost, askHost);
   /**
    * The page this panel describes, captured ONCE at mount.
    *
@@ -522,6 +578,46 @@ function createPanel(
    * until a later resolve actually succeeds.
    */
   let pinnedRecognition: Recognition | null = null;
+  /**
+   * The pinned page's title, for the ask section's preview — captured with
+   * `pinnedUrl` (at mount and at `reread()`), never read live, for the same
+   * reason the URL is pinned.
+   */
+  let pinnedTitle = document.title;
+  /**
+   * "Ask about this page" (Phase 1.1), in its own permanent host. Mounted once
+   * the header has landed — on every header arm, because pairedness and the
+   * `briefs` scope cannot be known before asking — and reset by `reread()`.
+   */
+  const ask = createAskSection(askHost, {
+    send: sendMessage,
+    setTimer: (fn, ms) => {
+      const timer = setInterval(fn, ms);
+      return () => {
+        clearInterval(timer);
+      };
+    },
+    page: () => ({
+      url: pinnedUrl,
+      title: pinnedTitle,
+      questions: pageQuestions(pinnedRecognition),
+    }),
+    reread: () => {
+      reread().catch(() => undefined);
+    },
+  });
+  let askMounted = false;
+  /**
+   * Mount the ask section the first time a header lands for this page — never
+   * once the panel has closed: a resolve that settles after teardown would
+   * otherwise start a poll on a detached panel (`closed`'s doc comment).
+   */
+  function mountAskOnce(): void {
+    if (!askMounted && !closed) {
+      askMounted = true;
+      ask.mount();
+    }
+  }
   /**
    * What the gateway told us it can serve here, from the resolve answer. `null`
    * until an answer arrives, and after one that carried no list — both mean the
@@ -683,6 +779,9 @@ function createPanel(
   const laneState: Record<AgentLane, LaneState> = {
     glossary: { kind: "collapsed" },
     oncall: { kind: "collapsed" },
+    huddle: { kind: "collapsed" },
+    excellence: { kind: "collapsed" },
+    janitor: { kind: "collapsed" },
     impact: { kind: "collapsed" },
     expert: { kind: "collapsed" },
     why: { kind: "collapsed" },
@@ -695,6 +794,9 @@ function createPanel(
   const laneOpen: Record<AgentLane, boolean> = {
     glossary: false,
     oncall: false,
+    huddle: false,
+    excellence: false,
+    janitor: false,
     impact: false,
     expert: false,
     why: false,
@@ -710,6 +812,28 @@ function createPanel(
    * ordinary panel: the lane materialises with the term and not before.
    */
   let term: TermState = { kind: "none" };
+  /**
+   * The summoned lanes (`huddle`, `excellence`) the user asked for in this view, from the
+   * palette. Empty until asked: a summoned lane never appears on its own. Per
+   * page, like `term` — `reread()` clears it — and gone with the panel on close.
+   * The ANSWER outlives both: its run is keyed on no page (`{kind:"summoned"}`).
+   */
+  let summoned: AgentLane[] = [];
+  /**
+   * The resource id the user asked "still used?" about (`janitor`), set only by
+   * that gesture — never by a mount snapshot, and never alongside a term. Per
+   * page, like `term`: `reread()` clears it, and it goes with the panel on close.
+   */
+  let resource: ResourceState = { kind: "none" };
+  /**
+   * Bumped whenever `resource` changes (and on `reread`). A resource lane's run and
+   * polls capture it and drop their answer when it moved on, so ref A's verdict can
+   * never paint under ref B's title — a sequence, not a ref comparison, so asking
+   * A, then B, then A again cannot let the first A's late answer through.
+   */
+  let resourceSeq = 0;
+  /** One line about a gesture this panel could not carry out (see PanelState.notice). */
+  let notice: string | null = null;
   /**
    * The selection a `related` menu entry (or palette selection intent) asked
    * Related about, kept so a LATER selection-less `loadRelated()` asks about it
@@ -826,7 +950,15 @@ function createPanel(
       file: fileResolution,
       offered: offeredLanes,
       term,
+      summoned,
+      resource,
     });
+  }
+
+  /** Has this resource lane's question moved on since `seq` was taken? Always
+   *  false for any other lane. */
+  function resourceMovedOn(lane: AgentLane, seq: number): boolean {
+    return LANE_RULES[lane].input === "resource" && seq !== resourceSeq;
   }
 
   function clearLanePoll(lane: AgentLane): void {
@@ -850,6 +982,10 @@ function createPanel(
    *  stops the loop rather than polling forever. */
   async function pollLane(lane: AgentLane): Promise<void> {
     const gen = generation;
+    // A resource lane's poll can never go out without its ref: every change of
+    // `resource` bumps `resourceSeq` and clears this lane's timer (`takeStillUsed`,
+    // `reread`), so a poll only ever runs for the ref its run was sent with.
+    const seq = resourceSeq;
     let res: unknown;
     try {
       // The SAME extra input the run sent — the two messages key one cache
@@ -869,7 +1005,7 @@ function createPanel(
       // state on screen rather than guessing a new one.
       return;
     }
-    if (closed || gen !== generation) {
+    if (closed || gen !== generation || resourceMovedOn(lane, seq)) {
       // The panel was torn down while this poll was in flight, OR a re-read
       // moved it on to a different item — either way, there's nothing left to
       // repaint, and scheduling another tick would poll — and, via
@@ -934,12 +1070,11 @@ function createPanel(
    */
   async function checkNavigation(): Promise<void> {
     if (!body.isConnected) {
-      // The self-toggle fallback path at the file's own end (`existing.remove()`
-      // when `__nimbusClose` is absent) removes a stale host directly, without
-      // going through `stopAgentPolls` — so this interval would otherwise keep
-      // firing forever with nothing left to paint into. Unreachable today (a
-      // host left by a real Nimbus panel always carries `__nimbusClose`), but
-      // the check is cheap insurance against a timer that never self-terminates.
+      // The host went away without `stopAgentPolls`: a page script detached it,
+      // or the self-toggle at the file's own end removed it as a decoy — which a
+      // panel left by a reloaded extension is, because its `__nimbusClose` was
+      // set from the OLD isolated world and this one cannot see it. Either way
+      // this interval would keep firing forever with nothing to paint into.
       if (navCheckTimer !== undefined) {
         clearInterval(navCheckTimer);
         navCheckTimer = undefined;
@@ -1032,8 +1167,13 @@ function createPanel(
     // on the old item would reopen EMPTY on the new one (its `laneState` is now
     // `collapsed`, whose rendered body is deliberately blank, and
     // `attachLaneToggle` swallows the programmatic re-open, so no run starts).
-    body.replaceChildren();
+    shellHost.replaceChildren();
     pinnedUrl = window.location.href;
+    pinnedTitle = document.title;
+    // The old page's question and run belong to the old page; the section
+    // mounts again, for this one, once this re-read's header lands.
+    ask.reset();
+    askMounted = false;
     lastCheckedUrl = pinnedUrl;
     pinnedRecognition = null;
     // Belongs with the other per-page resets above/below for the same reason as
@@ -1074,6 +1214,10 @@ function createPanel(
     // Keeping it would leave a glossary lane on the new page titled with a term
     // lifted from the old one.
     term = { kind: "none" };
+    summoned = [];
+    resource = { kind: "none" };
+    resourceSeq += 1;
+    notice = null;
     relatedSelection = null;
     relatedBody = (doc) => renderError(doc, "Loading…");
     relatedExpanded = true;
@@ -1082,7 +1226,7 @@ function createPanel(
       laneState[lane] = { kind: "collapsed" };
       laneOpen[lane] = false;
       // A run genuinely in flight for the OLD item is not cancelled — there is
-      // nothing upstream to cancel (ROADMAP C2.2) — but its answer is dropped by
+      // nothing upstream to cancel (architecture.md, "Abort is deferred") — but its answer is dropped by
       // the generation guard, and clearing the latch lets the new item's lane be
       // expanded straight away.
       laneInFlight.delete(lane);
@@ -1113,6 +1257,7 @@ function createPanel(
       return;
     }
     const gen = generation;
+    const seq = resourceSeq;
     laneInFlight.add(lane);
     // Optimistic: show progress immediately rather than leaving the lane
     // blank for a first expand, or leaving a stale failure message and its
@@ -1131,7 +1276,7 @@ function createPanel(
         ...laneRequestInput(lane, laneContext()),
       });
     } catch {
-      if (closed || gen !== generation) {
+      if (closed || gen !== generation || resourceMovedOn(lane, seq)) {
         // Checked BEFORE the delete below: a `reread` already cleared this
         // lane's OLD entry (see `reread`) and a fresh toggle may since have
         // added a NEW one for a genuinely in-flight run. Deleting here
@@ -1144,7 +1289,7 @@ function createPanel(
       paint();
       return;
     }
-    if (closed || gen !== generation) {
+    if (closed || gen !== generation || resourceMovedOn(lane, seq)) {
       // See `closed`'s own doc comment: a response landing after teardown
       // must not repaint a detached body or start a fresh poll timer that
       // `stopAgentPolls` has already run past. A re-read bumping `generation`
@@ -1211,12 +1356,12 @@ function createPanel(
    *  before replacing it, so a lane the user toggled doesn't spring back to its
    *  previous state. */
   function readOpenState(): void {
-    const open = body.querySelector<HTMLDetailsElement>('[data-lane="related"]');
+    const open = shellHost.querySelector<HTMLDetailsElement>('[data-lane="related"]');
     if (open !== null) {
       relatedExpanded = open.open;
     }
     for (const lane of AGENT_LANES) {
-      const el = body.querySelector<HTMLDetailsElement>(`[data-lane="${lane}"]`);
+      const el = shellHost.querySelector<HTMLDetailsElement>(`[data-lane="${lane}"]`);
       if (el !== null) {
         laneOpen[lane] = el.open;
       }
@@ -1238,7 +1383,7 @@ function createPanel(
    *  it, independent of whatever the caller's state happens to be. */
   function attachLaneToggles(): void {
     for (const lane of AGENT_LANES) {
-      const el = body.querySelector<HTMLDetailsElement>(`[data-lane="${lane}"]`);
+      const el = shellHost.querySelector<HTMLDetailsElement>(`[data-lane="${lane}"]`);
       if (el === null) {
         continue;
       }
@@ -1246,13 +1391,14 @@ function createPanel(
     }
   }
 
-  /** `paint`'s last step: the deploy-readiness section, below the shell, on a
-   *  surface it belongs on — re-appended into the panel's one `deployHost` (see
-   *  that element's doc comment for why it is never re-created). `shown` is the
-   *  header this repaint rendered, read for the item id it names. Extracted to
-   *  bring `paint` under the cognitive-complexity gate (Sonar `S3776`); what
-   *  renders is unchanged. */
-  function appendDeploySection(shown: HeaderState): void {
+  /** `paint`'s last step: the deploy-readiness section, mounted into the
+   *  panel's one permanent `deployHost` on a surface it belongs on, and
+   *  unmounted from it anywhere else (see that element's doc comment). `shown`
+   *  is the header this repaint rendered, read for the page's branch: only a
+   *  `resolved` header carries one (`item.branch`) — a chosen candidate does not.
+   *  Extracted to bring `paint` under the cognitive-complexity gate (Sonar
+   *  `S3776`). */
+  function syncDeploySection(shown: HeaderState): void {
     if (
       pinnedRecognition?.ok === true &&
       pinnedRecognition.scope !== undefined &&
@@ -1264,19 +1410,74 @@ function createPanel(
       pinnedRecognition.origin !== undefined &&
       deployBelongsOnSurface(pinnedRecognition.kind)
     ) {
-      const itemId = shownItemId(shown);
-      body.append(deployHost);
+      const targetRef = shown.kind === "resolved" ? shown.item.branch : undefined;
       mountDeploySection(
         deployHost,
         {
           product: pinnedRecognition.product,
           origin: pinnedRecognition.origin,
           scope: pinnedRecognition.scope,
+          ...(targetRef === undefined ? {} : { targetRef }),
+        },
+        sendToWorker,
+      );
+      return;
+    }
+    unmountDeploySection(deployHost);
+  }
+
+  /** `paint`'s pre-review step, beside `syncDeploySection` and extracted for the
+   *  same reason: mounted on a pull-request page, unmounted anywhere else. The
+   *  section keys itself by origin/product/ref, so a PR's own tabs do not
+   *  re-ask; `pinnedUrl` is only what the request carries. */
+  function syncPrereviewSection(shown: HeaderState): void {
+    if (
+      pinnedRecognition?.ok === true &&
+      pinnedRecognition.origin !== undefined &&
+      pinnedRecognition.kind === "pr"
+    ) {
+      const itemId = shownItemId(shown);
+      mountPrereviewSection(
+        prereviewHost,
+        {
+          origin: pinnedRecognition.origin,
+          product: pinnedRecognition.product,
+          ref: pinnedRecognition.ref,
+          pageUrl: pinnedUrl,
           ...(itemId === undefined ? {} : { itemId }),
         },
         sendToWorker,
       );
+      return;
     }
+    unmountPrereviewSection(prereviewHost);
+  }
+
+  /** `paint`'s incident-record step (N8.2, N8.7, N8.8), the pre-review step's
+   *  twin: mounted on a page `hasIncidentRecord` admits (a PagerDuty incident, a
+   *  Sentry issue, a Monte Carlo alert), unmounted anywhere else, keyed by
+   *  origin/product/ref. */
+  function syncIncidentSection(shown: HeaderState): void {
+    if (
+      pinnedRecognition !== null &&
+      hasIncidentRecord(pinnedRecognition) &&
+      pinnedRecognition.origin !== undefined
+    ) {
+      const itemId = shownItemId(shown);
+      mountIncidentSection(
+        incidentHost,
+        {
+          origin: pinnedRecognition.origin,
+          product: pinnedRecognition.product,
+          ref: pinnedRecognition.ref,
+          pageUrl: pinnedUrl,
+          ...(itemId === undefined ? {} : { itemId }),
+        },
+        sendToWorker,
+      );
+      return;
+    }
+    unmountIncidentSection(incidentHost);
   }
 
   function paint(): void {
@@ -1310,7 +1511,7 @@ function createPanel(
         // nothing — the only lane in this panel that is shown precisely so it can
         // say why it will not ask.
         visible.canRun
-          ? renderLaneBody(doc, laneState[visible.lane], nowMs, runLane(visible.lane))
+          ? renderLaneBody(doc, laneState[visible.lane], nowMs, runLane(visible.lane), visible.lane)
           : renderError(doc, visible.refusal ?? ""),
     }));
     const lanes: Lane[] = showsRelated(laneCtx)
@@ -1336,7 +1537,7 @@ function createPanel(
         ? undefined
         : { preview: capturePreview, onSend: confirmCapture, onCancel: cancelCapturePreview };
     const restoreFocus = focusKeeper();
-    body.replaceChildren(
+    shellHost.replaceChildren(
       renderShell(
         document,
         {
@@ -1346,6 +1547,7 @@ function createPanel(
           ...(fetchPreviewState === undefined ? {} : { fetchPreview: fetchPreviewState }),
           ...(capturePreviewState === undefined ? {} : { capturePreview: capturePreviewState }),
           ...(captureRefusal === null ? {} : { captureRefusal }),
+          ...(notice === null ? {} : { notice }),
         },
         (c) => {
           chosen = c;
@@ -1367,23 +1569,26 @@ function createPanel(
       ),
     );
     attachLaneToggles();
-    appendDeploySection(shown);
+    syncDeploySection(shown);
+    syncPrereviewSection(shown);
+    syncIncidentSection(shown);
     restoreFocus();
   }
 
   /**
-   * `paint` rebuilds the body, which drops focus from whatever held it. An
+   * `paint` rebuilds the shell, which drops focus from whatever held it. An
    * intent lands focus on purpose (`applyIntent`), and the answer's repaint a
    * moment later would otherwise throw it back to the document. Returns the step
    * that puts focus back on the equivalent element of the NEW render: a lane's
-   * summary by its lane id, a candidate button by its position, or the deploy
-   * heading (whose host is re-appended, not re-created). Anything else is left
-   * where the rebuild leaves it, which is what every paint did before this.
+   * summary by its lane id, or a candidate button by its position. Focus outside
+   * the shell — the deploy heading, the ask section — is never touched: those
+   * hosts are not rebuilt, so their focus survives on its own. Anything else is
+   * left where the rebuild leaves it, which is what every paint did before this.
    */
   function focusKeeper(): () => void {
-    const root = body.getRootNode();
+    const root = shellHost.getRootNode();
     const active = root instanceof ShadowRoot ? root.activeElement : null;
-    if (!(active instanceof HTMLElement) || !body.contains(active)) {
+    if (!(active instanceof HTMLElement) || !shellHost.contains(active)) {
       return () => undefined;
     }
     const find = refinder(active);
@@ -1400,11 +1605,17 @@ function createPanel(
     if (active.classList.contains("nimbus-related__lane-title")) {
       const lane = active.closest<HTMLElement>("[data-lane]")?.dataset["lane"] ?? "";
       return () =>
-        body.querySelector<HTMLElement>(`[data-lane="${lane}"] .nimbus-related__lane-title`);
+        shellHost.querySelector<HTMLElement>(`[data-lane="${lane}"] .nimbus-related__lane-title`);
     }
     if (active.classList.contains("nimbus-related__candidate")) {
-      const index = [...body.querySelectorAll(".nimbus-related__candidate")].indexOf(active);
-      return () => body.querySelectorAll<HTMLElement>(".nimbus-related__candidate").item(index);
+      const index = [...shellHost.querySelectorAll(".nimbus-related__candidate")].indexOf(active);
+      return () =>
+        shellHost.querySelectorAll<HTMLElement>(".nimbus-related__candidate").item(index);
+    }
+    if (active.classList.contains("nimbus-panel__notice")) {
+      // The can't-answer notice takes focus so a screen reader reads it; a repaint
+      // replaces it, and focus must follow it rather than fall out of the panel.
+      return () => shellHost.querySelector<HTMLElement>(".nimbus-panel__notice");
     }
     return () => (active.isConnected ? active : null);
   }
@@ -1428,6 +1639,7 @@ function createPanel(
       header = { kind: "error", surface: null, message: "Couldn't connect to Nimbus." };
       fetchState = null;
       paint();
+      mountAskOnce();
       releaseParked();
       return;
     }
@@ -1480,6 +1692,7 @@ function createPanel(
       captureState = null;
     }
     paint();
+    mountAskOnce();
     releaseParked();
   }
 
@@ -1750,7 +1963,7 @@ function createPanel(
     captureState = {
       kind: "error",
       surface,
-      message: `Saved a copy of “${capture.title}” to Nimbus.`,
+      message: savedInPanel(capture),
     };
     pendingCapture = null;
     capturePreview = null;
@@ -1856,7 +2069,9 @@ function createPanel(
    *    lane must never run against a different item than the pinned one.
    * 2. A selection goes straight to `applySelection`, even while the header is
    *    loading — today's menu behaviour; it sets `term` before it paints or runs.
-   *    It also drops any parked intent: the last gesture wins.
+   *    It also drops any parked intent: the last gesture wins. The exception is a
+   *    `still-used` selection, which parks like a lane intent: the roster decides
+   *    whether its lane may exist, so nothing is sent before the header lands.
    * 3. Anything else waits in `pendingIntent` while the header is loading.
    * 4. Otherwise it is applied now (`applyResolvedIntent`).
    */
@@ -1892,6 +2107,25 @@ function createPanel(
 
   /** Steps 2–4 of `applyIntent`: the pin names the item the tab is on. */
   function applyOnPinnedItem(intent: PanelIntent): void {
+    if (intent.kind === "selection" && intent.intent === "still-used") {
+      pendingIntent = null;
+      if (header.kind === "loading") {
+        // Unlike `define`, this waits for the header: the roster decides whether
+        // the lane may exist at all, and nothing may be sent before it is known.
+        // The resource is NOT taken yet — a gesture that supersedes this one before
+        // the header lands must leave no janitor lane behind — but the snapshot term
+        // is dropped now, so no Definition lane flashes up meanwhile.
+        dropSnapshotTerm();
+        notice = null;
+        paint();
+        pendingIntent = intent;
+        return;
+      }
+      takeStillUsed(intent.text);
+      applyStillUsed();
+      return;
+    }
+    notice = null;
     if (intent.kind === "selection") {
       // The last gesture wins and runs never queue: a lane parked while the
       // header loads must not also run once it lands.
@@ -1922,6 +2156,64 @@ function createPanel(
   }
 
   /**
+   * Drop a term nobody asked about — a fresh mount's snapshot of the live
+   * selection, whose glossary lane was never run. A definition the user DID ask
+   * for (its lane has left `collapsed`) is kept, poll and all: a still-used
+   * gesture answers a different question, and must not wipe this one or leave its
+   * poll asking with no term.
+   */
+  function dropSnapshotTerm(): void {
+    if (laneState.glossary.kind === "collapsed") {
+      term = { kind: "none" };
+      clearLanePoll("glossary");
+    }
+  }
+
+  /**
+   * Take in a "still used?" selection: it drops the mount snapshot's term (see
+   * `dropSnapshotTerm`) and becomes the resource. A different question than the one on screen
+   * supersedes it: the old run's latch and poll timer are dropped, its answers
+   * will be discarded (`resourceSeq`), and the lane starts again from collapsed.
+   */
+  function takeStillUsed(text: string): void {
+    const next = resourceStateFrom(text);
+    dropSnapshotTerm();
+    notice = null;
+    if (JSON.stringify(next) !== JSON.stringify(resource)) {
+      resource = next;
+      resourceSeq += 1;
+      clearLanePoll("janitor");
+      laneInFlight.delete("janitor");
+      laneState.janitor = { kind: "collapsed" };
+    }
+    paint();
+  }
+
+  /**
+   * Ask the janitor lane, once the header (and so the roster) is known. A gateway
+   * that cannot answer here — it does not offer the lane, its roster could not be
+   * read, or this browser is not paired — gets one line rather than nothing: the
+   * menu entry is on every selection, so silence would look like a broken click.
+   * The ask is withdrawn, so a later reload of this view cannot surface it unasked.
+   */
+  function applyStillUsed(): void {
+    if (!visibleLanes(laneContext()).some((visible) => visible.lane === "janitor")) {
+      resource = { kind: "none" };
+      resourceSeq += 1;
+      notice = CANT_ANSWER_STILL_USED;
+      paint();
+      focusIn(".nimbus-panel__notice");
+      return;
+    }
+    expandLane("janitor");
+    const kind = laneState.janitor.kind;
+    if (kind === "collapsed" || kind === "failed") {
+      sendAgentRun("janitor").catch(() => undefined);
+    }
+    focusIn(laneTitleSelector("janitor"));
+  }
+
+  /**
    * Expand a lane and ask it — but only a lane this panel would show, and only
    * when it has nothing to show yet: `collapsed`, or `failed` (re-asking a failed
    * lane is the Re-run the user would otherwise click). `sendAgentRun` has no
@@ -1930,7 +2222,16 @@ function createPanel(
    * offer runs nothing and focuses the header.
    */
   function applyLaneIntent(lane: AgentLane): void {
+    // Asking IS what makes a summoned lane exist — tried before the visibility
+    // check, which still decides (on the roster) whether it may show at all. A
+    // summon the roster refused is withdrawn, so a later reload of this view that
+    // learns the gateway serves it does not show it unasked.
+    const before = summoned;
+    if (LANE_RULES[lane].input === "summoned" && !summoned.includes(lane)) {
+      summoned = [...summoned, lane];
+    }
     if (!visibleLanes(laneContext()).some((visible) => visible.lane === lane)) {
+      summoned = before;
       heading.focus();
       return;
     }
@@ -2024,6 +2325,9 @@ function createPanel(
     loadHeader,
     loadRelated,
     stopPolling: stopAgentPolls,
+    stopAsk: () => {
+      ask.stop();
+    },
     checkNavigation,
     applySelection,
     applyIntent,
@@ -2076,6 +2380,7 @@ function mount(): void {
   const teardown = (): void => {
     controller.abort();
     view.stopPolling();
+    view.stopAsk();
     host.remove();
   };
   host.__nimbusClose = teardown;
@@ -2086,7 +2391,9 @@ function mount(): void {
   document.addEventListener(
     "keydown",
     (event) => {
-      if (event.key === "Escape") {
+      // Not while composing: an IME uses Escape to cancel its candidate list,
+      // and that must not also close the panel under a half-typed question.
+      if (event.key === "Escape" && !event.isComposing) {
         event.stopPropagation();
         event.preventDefault();
         teardown();
@@ -2144,15 +2451,23 @@ function mount(): void {
     .catch(() => undefined);
 }
 
-// Self-toggle entry: an existing panel closes via its own teardown (aborting its
-// listeners); otherwise mount a fresh one.
-const existing = document.getElementById(HOST_ID) as NimbusHost | null;
-if (existing !== null) {
-  if (existing.__nimbusClose !== undefined) {
-    existing.__nimbusClose();
+// Self-toggle entry, as the palette's `togglePalette`: a host counts as ours only
+// if it carries the `__nimbusClose` expando, set from the isolated world where
+// page script cannot forge it. Ours closes via its own teardown (aborting its
+// listeners) and the press stops there. Anything else under the id is a decoy —
+// every match, not only the first — removed before a fresh mount, so a planted
+// `<div id="nimbus-related-host">` cannot swallow the press.
+let ownClose: (() => void) | null = null;
+for (const el of document.querySelectorAll(`#${HOST_ID}`)) {
+  const close = (el as NimbusHost).__nimbusClose;
+  if (ownClose === null && typeof close === "function") {
+    ownClose = close;
   } else {
-    existing.remove();
+    el.remove();
   }
-} else {
+}
+if (ownClose === null) {
   mount();
+} else {
+  ownClose();
 }

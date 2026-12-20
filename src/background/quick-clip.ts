@@ -1,51 +1,122 @@
-import type { ClipRequest, ClipResponse } from "../shared/messages.ts";
-import type { CaptureResult, ToastState } from "../shared/types.ts";
+import { CLIP_ERROR_TEXT, QUEUED_TEXT, RATE_LIMITED_TEXT } from "../shared/clip-messages.ts";
+import { FALLBACK_SAVED, FALLBACK_UPDATED } from "../shared/fallback-wording.ts";
+import type { ClipPdfResponse, ClipRequest, ClipResponse } from "../shared/messages.ts";
+import {
+  PDF_CLIP_ERRORS,
+  PDF_LOCAL_TEXT,
+  PDF_SCOPE_HOTKEY_TEXT,
+  PDF_SELECTION_TEXT,
+  pdfFailureLine,
+  pdfSuccessLine,
+  stripFragment,
+} from "../shared/pdf.ts";
+import { TRANSCRIPT_SAVED, TRANSCRIPT_UPDATED } from "../shared/transcript-wording.ts";
+import type {
+  CaptureFallback,
+  CaptureResult,
+  CaptureShape,
+  ToastState,
+  TranscriptSource,
+} from "../shared/types.ts";
 import { isRestrictedUrl } from "./capture-tab.ts";
+import { detectPdf } from "./pdf-clip.ts";
 
-const RATE_LIMITED_TEXT = "Nimbus is busy — queued, will retry shortly.";
+function successToastText(
+  res: Extract<ClipResponse, { ok: true }>,
+  shape?: CaptureShape,
+  transcript?: TranscriptSource,
+  fallback?: CaptureFallback,
+): string {
+  const updated = res.status === "updated";
+  if (res.bookmarked === true) {
+    return "Saved as a bookmark.";
+  }
+  if (transcript !== undefined) {
+    return updated ? TRANSCRIPT_UPDATED : TRANSCRIPT_SAVED;
+  }
+  if (fallback !== undefined) {
+    return updated ? FALLBACK_UPDATED[fallback] : FALLBACK_SAVED[fallback];
+  }
+  const suffix = shape === "full" ? " (full page)" : "";
+  return updated ? `Updated in Nimbus${suffix}.` : `Saved to Nimbus${suffix}.`;
+}
 
-// Deliberately the popup's vocabulary (src/popup/popup.ts CLIP_MESSAGES): the quick
-// clip is the same operation from a different entry point, so it must not invent a
-// second set of words for the same outcomes.
-const ERROR_TEXT: Record<string, string> = {
-  not_paired: "Pair a browser first (Options).",
-  unauthorized: "Pairing expired — re-pair in Options.",
-  invalid_request: "Couldn't save this page.",
-  payload_too_large: "Too large for Nimbus to save.",
-  // handleClip queues `unreachable` / `server_error`, so those normally surface as
-  // the offline toast below. They are kept as a defensive fallback: quickClip also
-  // synthesises a bare (un-queued) server_error when the clip call itself rejects,
-  // and a future handleClip that stops queuing would otherwise fall to the generic
-  // text with no hint of what went wrong.
-  server_error: "Nimbus had an error saving this.",
-  unreachable: "Can't reach Nimbus — is the gateway running?",
-};
-
-/** Map a clip response to the toast to show. */
-export function toToastState(res: ClipResponse): ToastState {
+/**
+ * Map a clip response to the toast to show. A full-page save says so — the
+ * shape is a remembered default the hotkey user cannot see — and every other
+ * outcome reads the same whatever the shape.
+ */
+export function toToastState(
+  res: ClipResponse,
+  shape?: CaptureShape,
+  transcript?: TranscriptSource,
+  fallback?: CaptureFallback,
+): ToastState {
   if (res.ok) {
-    if (res.bookmarked === true) {
-      return { variant: "success", text: "Saved as a bookmark." };
-    }
-    return {
-      variant: "success",
-      text: res.status === "updated" ? "Updated in Nimbus." : "Saved to Nimbus.",
-    };
+    return { variant: "success", text: successToastText(res, shape, transcript, fallback) };
   }
   // Queued like the offline case, but the gateway is up — say so.
   if (res.reason === "rate_limited") {
     return { variant: "offline", text: RATE_LIMITED_TEXT };
   }
   if (res.queued === true) {
-    return { variant: "offline", text: "Saved offline — will sync when Nimbus is back." };
+    return { variant: "offline", text: QUEUED_TEXT };
   }
-  return { variant: "error", text: ERROR_TEXT[res.reason] ?? "Couldn't save this page." };
+  return { variant: "error", text: CLIP_ERROR_TEXT[res.reason] ?? "Couldn't save this page." };
+}
+
+/**
+ * The toast for a PDF clip. The hotkey has no way to show a command to paste, so a
+ * missing `pdf` scope reads as a pointer to the toolbar button when a bookmark was
+ * saved; every other line is the shared one.
+ */
+export function toPdfToastState(res: ClipPdfResponse): ToastState {
+  if (res.ok) {
+    return { variant: "success", text: pdfSuccessLine(res.success) };
+  }
+  const bookmark = res.bookmark;
+  const saved = bookmark?.ok === true;
+  if (!PDF_CLIP_ERRORS[res.reason].bookmark) {
+    const waiting = res.reason === "busy" || res.reason === "rate_limited";
+    return {
+      variant: waiting ? "offline" : "error",
+      text: pdfFailureLine(res.reason, null),
+    };
+  }
+  const text =
+    res.reason === "insufficient_scope" && saved
+      ? PDF_SCOPE_HOTKEY_TEXT
+      : pdfFailureLine(res.reason, bookmark ?? null);
+  if (saved) {
+    return { variant: "success", text };
+  }
+  const queued =
+    bookmark !== undefined &&
+    !bookmark.ok &&
+    (bookmark.reason === "rate_limited" || bookmark.queued === true);
+  return { variant: queued ? "offline" : "error", text };
 }
 
 export interface QuickClipDeps {
   readonly activeTab: () => Promise<{ id: number; url: string; title: string }>;
-  readonly runCapture: (tabId: number, mode: "article" | "selection") => Promise<CaptureResult>;
+  readonly runCapture: (
+    tabId: number,
+    mode: "article" | "selection",
+    shape?: CaptureShape,
+  ) => Promise<CaptureResult>;
+  /** The remembered default; read for a page clip only, never a selection. */
+  readonly captureShape: () => Promise<CaptureShape>;
   readonly clip: (req: ClipRequest) => Promise<ClipResponse>;
+  /** The target tab's live URL and title; read only when PDFs are allowed. */
+  readonly tabInfo: (tabId: number) => Promise<{ url: string; title: string } | null>;
+  /** The page's own content type, or null when it cannot be read. */
+  readonly probe: (tabId: number) => Promise<string | null>;
+  /**
+   * The PDF path for a tab — posts, falls back to a bookmark, never queues. It is
+   * pinned to the fragment-free URL detection read, and answers `tab_changed`
+   * when the tab has moved on since.
+   */
+  readonly clipPdf: (tabId: number, expectedUrl: string) => Promise<ClipPdfResponse>;
   /** Restricted = injection is known to be impossible → go straight to the badge. */
   readonly showFeedback: (tabId: number, state: ToastState, restricted?: boolean) => Promise<void>;
 }
@@ -55,16 +126,60 @@ const CANT_CLIP: ToastState = {
   text: "Nimbus can't clip browser system or store pages.",
 };
 
+/** A selection passes no shape at all; a page clip passes the one it read. */
+function captureFor(
+  deps: QuickClipDeps,
+  tabId: number,
+  mode: "article" | "selection",
+  shape: CaptureShape | undefined,
+): Promise<CaptureResult> {
+  return shape === undefined ? deps.runCapture(tabId, mode) : deps.runCapture(tabId, mode, shape);
+}
+
+/**
+ * The PDF branch of a quick clip. `true` when it handled the tab (a toast was
+ * shown); `false` when the tab is not a PDF and the ordinary capture should run.
+ */
+async function quickClipPdf(
+  deps: QuickClipDeps,
+  mode: "article" | "selection",
+  tabId: number,
+  url: string,
+): Promise<boolean> {
+  const detection = await detectPdf(deps, tabId, url);
+  if (detection === "local-pdf") {
+    await deps.showFeedback(tabId, { variant: "error", text: PDF_LOCAL_TEXT });
+    return true;
+  }
+  if (detection !== "pdf") {
+    return false;
+  }
+  if (mode === "selection") {
+    await deps.showFeedback(tabId, { variant: "error", text: PDF_SELECTION_TEXT });
+    return true;
+  }
+  // A rejection still shows a toast: the hotkey has no other channel.
+  const res = await deps
+    .clipPdf(tabId, stripFragment(url))
+    .catch((): ClipPdfResponse => ({ kind: "clip-pdf", ok: false, reason: "server_error" }));
+  await deps.showFeedback(tabId, toPdfToastState(res));
+  return true;
+}
+
 /**
  * Clip a tab without the popup. `clickedTabId`, when given (a context-menu click),
  * wins over the active tab: a right-click in a non-focused window targets a
  * different tab than `tabs.query({active, currentWindow})`, and the `activeTab`
  * grant belongs to the CLICKED tab, so injecting anywhere else would fail.
+ *
+ * `allowPdf` is the hotkey and menu's alone: the palette's route, whose sender is a
+ * content script, leaves it false and so never probes a tab or reaches the PDF path.
  */
 export async function quickClip(
   deps: QuickClipDeps,
   mode: "article" | "selection",
   clickedTabId?: number,
+  allowPdf = false,
 ): Promise<void> {
   let active: { id: number; url: string; title: string } | null = null;
   try {
@@ -77,15 +192,33 @@ export async function quickClip(
     return; // nothing to clip
   }
   // The URL is only known for the tab `activeTab()` reported. For a click on some
-  // other tab we skip the pre-check and let capture fail into the badge path.
-  const url = active !== null && active.id === tabId ? active.url : null;
+  // other tab we skip the pre-check and let capture fail into the badge path —
+  // unless PDFs are allowed, where the tab's own live URL is read first.
+  let url = active !== null && active.id === tabId ? active.url : null;
+  // `clipPdf` re-reads the tab through `tabInfo` and answers `tab_changed` when it
+  // cannot, so a tab `tabInfo` cannot read is never sent down the PDF path.
+  let pdfDetectable = false;
+  if (allowPdf) {
+    const info = await deps.tabInfo(tabId).catch(() => null);
+    pdfDetectable = info !== null;
+    url = info?.url ?? url;
+  }
   if (url !== null && isRestrictedUrl(url)) {
     await deps.showFeedback(tabId, CANT_CLIP, true);
     return;
   }
+  if (pdfDetectable && url !== null && (await quickClipPdf(deps, mode, tabId, url))) {
+    return;
+  }
+  // A pref that cannot be read falls back to readable rather than costing the
+  // hotkey its clip — the hotkey has no other channel to say what went wrong.
+  const shape =
+    mode === "article"
+      ? await deps.captureShape().catch((): CaptureShape => "readable")
+      : undefined;
   let capture: CaptureResult;
   try {
-    capture = await deps.runCapture(tabId, mode);
+    capture = await captureFor(deps, tabId, mode, shape);
   } catch {
     await deps.showFeedback(tabId, CANT_CLIP, true);
     return;
@@ -102,5 +235,5 @@ export async function quickClip(
   } catch {
     res = { kind: "clip", ok: false, reason: "server_error" };
   }
-  await deps.showFeedback(tabId, toToastState(res));
+  await deps.showFeedback(tabId, toToastState(res, shape, capture.transcript, capture.fallback));
 }

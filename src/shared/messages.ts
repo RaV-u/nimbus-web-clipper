@@ -40,14 +40,28 @@ import {
   laneFindingsFrom,
   synthesisFrom,
 } from "./findings-guards.ts";
+import {
+  type IncidentMissReason,
+  type IncidentView,
+  isIncidentMissReason,
+  parseIncidentView,
+} from "./incident.ts";
 import { isObject } from "./is-object.ts";
 import { isProduct } from "./origins.ts";
 import type { PanelIntent, PanelSelection } from "./panel-host.ts";
+import { isPdfClipError, isPdfClipSuccess, type PdfClipError, type PdfClipSuccess } from "./pdf.ts";
+import {
+  isPrereviewMissReason,
+  type PrereviewBrief,
+  type PrereviewMissReason,
+  parsePrereviewBrief,
+} from "./prereview.ts";
 import type { ClipPreview } from "./preview.ts";
 import type { QueuedClipView } from "./queue.ts";
 import { isRelatedHit } from "./related.ts";
+import { isNormalisedResourceRef } from "./resource-ref.ts";
 import { safeHttpUrl } from "./safe-url.ts";
-import { isServiceBinding, type ServiceBinding } from "./services.ts";
+import { isSendableBranch, isServiceBinding, type ServiceBinding } from "./services.ts";
 import { isNormalisedTerm } from "./term.ts";
 import {
   AGENT_ERRORS,
@@ -61,6 +75,8 @@ import {
   type FetchOutcome,
   FILE_MISS_REASONS,
   type FileResolution,
+  isCaptureShape,
+  isTranscriptSource,
   LANE_RULES,
   type LaneState,
   type PairError,
@@ -128,6 +144,14 @@ export interface ClipRequest {
   readonly tags: string[];
 }
 
+export interface ClipPdfRequest {
+  readonly kind: "clip-pdf";
+  readonly tabId: number;
+  /** The fragment-free URL the user confirmed; the worker refuses a tab that has moved. */
+  readonly expectedUrl: string;
+  readonly tags: string[];
+}
+
 export interface RelatedRequest {
   readonly kind: "related";
   readonly title?: string;
@@ -153,7 +177,7 @@ export interface ResolveRequest {
  * sender's own tab, which the browser supplies and the page cannot forge.
  */
 /**
- * Never-clip-twice (roadmap 1.1): is the page the popup is open on already in
+ * Never-clip-twice (architecture.md, "never-clip-twice"): is the page the popup is open on already in
  * Nimbus? One `/v1/items/resolve` read, for ANY http(s) page — unlike
  * `resolve`, which answers only on a recognised product page and also starts
  * the roster and connector-health reads.
@@ -216,6 +240,17 @@ export interface PaletteIntentRequest {
   readonly intent: PanelIntent;
 }
 
+/**
+ * Open the brief page about the page the palette is drawn on.
+ *
+ * No payload, deliberately: the worker takes the tab from `sender.tabId`, as for
+ * the palette's other two messages, so a hostile page cannot name another tab.
+ * A field a caller adds is ignored, never read.
+ */
+export interface AskPageRequest {
+  readonly kind: "ask-page";
+}
+
 /** The palette's two clip rows. Same tab rule as `PaletteIntentRequest`. */
 export interface QuickClipRequest {
   readonly kind: "quick-clip";
@@ -262,6 +297,11 @@ interface LaneInput {
    * so an unnormalised or over-long term never reaches the handler.
    */
   readonly term?: string;
+  /**
+   * The selected resource id for a `{input:"resource"}` lane. Already normalised by
+   * `normaliseResourceRef` (shared/resource-ref.ts); the guard re-checks it.
+   */
+  readonly resourceRef?: string;
 }
 
 /** Expand a lane: run its agent (or return the cached state if one already
@@ -301,7 +341,7 @@ export interface UnpairRequest {
   readonly kind: "unpair";
 }
 
-/** Ask the service worker to find a local gateway (roadmap 3.5). */
+/** Ask the service worker to find a local gateway (architecture.md § Discovery). */
 export interface DiscoverRequest {
   readonly kind: "discover";
 }
@@ -317,7 +357,12 @@ export interface BriefTabsRequest {
  * is told, with no merge rule in the handler to get wrong.
  */
 export type BriefPick =
-  | { readonly kind: "tab"; readonly id: number }
+  /**
+   * `url`, when present, is the address the tab must STILL be on when the worker
+   * reads it — the panel names the page it is pinned to, and a tab that has moved
+   * on is dropped rather than read. Absent for the brief page's picks.
+   */
+  | { readonly kind: "tab"; readonly id: number; readonly url?: string }
   | { readonly kind: "passages"; readonly url: string };
 
 /**
@@ -342,6 +387,28 @@ export interface BriefStartRequest {
    * default silently — the one thing a control over egress must never do.
    */
   readonly useIndex: boolean;
+}
+
+/**
+ * Ask about the page the panel is on (Phase 1.1, panel half).
+ *
+ * There is no tab id here on purpose: the worker takes the tab from
+ * `sender.tabId`, never from the payload, so a content script can only ever
+ * ask about its own tab. `pageUrl` is the panel's pinned URL; the worker refuses
+ * when the tab has moved on from it. `useIndex` is required for the same reason
+ * `BriefStartRequest`'s is — an absent egress control must never default.
+ */
+export interface BriefPanelStartRequest {
+  readonly kind: "brief-panel-start";
+  readonly question: string;
+  readonly useIndex: boolean;
+  readonly pageUrl: string;
+}
+
+/** The newest panel run for `pageUrl`, so a reopened panel picks its answer back up. */
+export interface BriefPanelLatestRequest {
+  readonly kind: "brief-panel-latest";
+  readonly pageUrl: string;
 }
 
 /** Read a brief's current state. Read-only — never invokes. */
@@ -381,6 +448,20 @@ export interface PassageDropRequest {
 /** Empty the whole collection. Carries nothing: there is nothing to name. */
 export interface PassageClearRequest {
   readonly kind: "passage-clear";
+}
+
+/**
+ * Forget the popup's tag history. Carries nothing; the worker refuses it unless
+ * the sender is one of the extension's own pages, and answers `{ ok }`.
+ */
+export interface TagHistoryClearRequest {
+  readonly kind: "tag-history-clear";
+}
+
+/** `ok: false` when the sender was refused or the history could not be removed. */
+export interface TagHistoryClearResponse {
+  readonly kind: "tag-history-clear";
+  readonly ok: boolean;
 }
 
 /**
@@ -500,9 +581,11 @@ export function isEgressProveRequest(v: unknown): v is EgressProveRequest {
 }
 
 export type ExtensionRequest =
+  | AskPageRequest
   | CaptureRequest
   | PairRequest
   | ClipRequest
+  | ClipPdfRequest
   | RelatedRequest
   | ResolveRequest
   | CueOpenRequest
@@ -520,12 +603,15 @@ export type ExtensionRequest =
   | DiscoverRequest
   | BriefTabsRequest
   | BriefStartRequest
+  | BriefPanelStartRequest
+  | BriefPanelLatestRequest
   | BriefStateRequest
   | BriefSaveRequest
   | BriefLogRequest
   | BriefLogClearRequest
   | PassageDropRequest
   | PassageClearRequest
+  | TagHistoryClearRequest
   | EgressWindowRequest
   | EgressVerifyRequest
   | EgressProveRequest
@@ -537,7 +623,11 @@ export type ExtensionRequest =
   | DoraMetricsRequest
   | MetricsStatsRequest
   | OpenDoraRequest
-  | ClipLookupRequest;
+  | ClipLookupRequest
+  | PrereviewRequest
+  | PrereviewDismissRequest
+  | IncidentRequest
+  | IncidentsHintDismissRequest;
 
 export type PairResponse =
   | { readonly kind: "pair"; readonly ok: true; readonly label: string }
@@ -555,6 +645,16 @@ export type ClipResponse =
       readonly ok: false;
       readonly reason: ClipError;
       readonly queued?: boolean;
+    };
+
+export type ClipPdfResponse =
+  | { readonly kind: "clip-pdf"; readonly ok: true; readonly success: PdfClipSuccess }
+  | {
+      readonly kind: "clip-pdf";
+      readonly ok: false;
+      readonly reason: PdfClipError;
+      readonly bookmark?: ClipResponse;
+      readonly scopeGap?: ScopeGap;
     };
 
 export type RelatedResponse =
@@ -584,11 +684,15 @@ export type ResolveResponse =
        * failed is a far larger claim than the one we failed to check. Same
        * fail-open as `connector`, above.
        *
+       * Except for a SUMMONED lane (`huddle`, `excellence`), which absent HIDES: it never
+       * rendered before the roster existed, so not knowing is no reason to offer it.
+       *
        * Absent is NOT the same as "we did not learn", though, and reading it that
        * way is how the wrong lanes get offered. A roster read that failed outright
        * still sends a PRESENT, narrowed list on a surface whose lanes need an arm
        * only a new enough gateway serves (`issue`, `incident`) — the lanes we could
-       * not confirm are withheld, the rest are not. It is `offeredLanes`
+       * not confirm are withheld, the rest are not — and on an unrecognised page,
+       * paired, it is always present (`offeredOnAnyPage`). It is `offeredLanes`
        * (`background/agents-capability.ts`) that decides which of the two a failed
        * read produces, per surface, and the reasoning lives there.
        */
@@ -675,6 +779,7 @@ export type ExtensionResponse =
   | CaptureResponse
   | PairResponse
   | ClipResponse
+  | ClipPdfResponse
   | RelatedResponse
   | ResolveResponse
   | FetchResponse
@@ -695,7 +800,13 @@ function isClipPreview(v: unknown): v is ClipPreview {
     v["fields"].every(isPreviewField) &&
     typeof v["excerpt"] === "string" &&
     typeof v["bodyLength"] === "number" &&
-    typeof v["truncated"] === "boolean"
+    typeof v["truncated"] === "boolean" &&
+    (v["notices"] === undefined ||
+      (Array.isArray(v["notices"]) && v["notices"].every((n) => typeof n === "string"))) &&
+    (v["keepsChars"] === undefined ||
+      (typeof v["keepsChars"] === "number" &&
+        Number.isInteger(v["keepsChars"]) &&
+        v["keepsChars"] > 0))
   );
 }
 
@@ -722,7 +833,11 @@ export function isPairRequest(v: unknown): v is PairRequest {
   );
 }
 
-function isCaptureResult(v: unknown): v is CaptureResult {
+/**
+ * The ONE guard for a CaptureResult — the messaging boundary uses it, and so
+ * does `browser/scripting.ts` for the value a page's `__nimbusCapture` returned.
+ */
+export function isCaptureResult(v: unknown): v is CaptureResult {
   return (
     isObject(v) &&
     typeof v["url"] === "string" &&
@@ -739,7 +854,12 @@ function isCaptureResult(v: unknown): v is CaptureResult {
     typeof v["title"] === "string" &&
     (v["mode"] === "article" || v["mode"] === "selection") &&
     typeof v["body"] === "string" &&
-    typeof v["readableFound"] === "boolean"
+    typeof v["readableFound"] === "boolean" &&
+    (v["shape"] === undefined || isCaptureShape(v["shape"])) &&
+    (v["transcript"] === undefined || isTranscriptSource(v["transcript"])) &&
+    (v["fallback"] === undefined || v["fallback"] === "main" || v["fallback"] === "page") &&
+    // A body is a transcript or a fallback's text, never both.
+    (v["fallback"] === undefined || v["transcript"] === undefined)
   );
 }
 
@@ -750,6 +870,50 @@ export function isClipRequest(v: unknown): v is ClipRequest {
     isCaptureResult(v["capture"]) &&
     Array.isArray(v["tags"]) &&
     v["tags"].every((t) => typeof t === "string")
+  );
+}
+
+export function isClipResponse(v: unknown): v is ClipResponse {
+  if (!isObject(v) || v["kind"] !== "clip") {
+    return false;
+  }
+  if (v["ok"] === true) {
+    return (
+      (v["status"] === "created" || v["status"] === "updated") &&
+      typeof v["bookmarked"] === "boolean"
+    );
+  }
+  return (
+    v["ok"] === false &&
+    typeof v["reason"] === "string" &&
+    (v["queued"] === undefined || typeof v["queued"] === "boolean")
+  );
+}
+
+export function isClipPdfRequest(v: unknown): v is ClipPdfRequest {
+  return (
+    isObject(v) &&
+    v["kind"] === "clip-pdf" &&
+    typeof v["tabId"] === "number" &&
+    Number.isInteger(v["tabId"]) &&
+    typeof v["expectedUrl"] === "string" &&
+    Array.isArray(v["tags"]) &&
+    v["tags"].every((t) => typeof t === "string")
+  );
+}
+
+export function isClipPdfResponse(v: unknown): v is ClipPdfResponse {
+  if (!isObject(v) || v["kind"] !== "clip-pdf") {
+    return false;
+  }
+  if (v["ok"] === true) {
+    return isPdfClipSuccess(v["success"]);
+  }
+  return (
+    v["ok"] === false &&
+    isPdfClipError(v["reason"]) &&
+    (v["bookmark"] === undefined || isClipResponse(v["bookmark"])) &&
+    (v["scopeGap"] === undefined || isScopeGap(v["scopeGap"]))
   );
 }
 
@@ -801,6 +965,7 @@ export const MAX_INTENT_TEXT = 8192;
 const SELECTION_INTENTS: readonly string[] = [
   "define",
   "related",
+  "still-used",
 ] satisfies readonly PanelSelection["intent"][];
 const BARE_INTENT_KINDS: ReadonlySet<string> = new Set(["deploy", "related", "candidates"]);
 
@@ -808,9 +973,14 @@ function isIntentText(v: unknown): v is string {
   return typeof v === "string" && v !== "" && v.length <= MAX_INTENT_TEXT;
 }
 
-/** A page lane only: the term lane's question is a selection, sent as one. */
-function isPageLane(v: unknown): v is AgentLane {
-  return isAgentLane(v) && LANE_RULES[v].input === "page";
+/** A page or summoned lane: a term or resource lane's question is a selection,
+ *  sent as one, so a bare lane intent for either is refused. */
+function isIntentLane(v: unknown): v is AgentLane {
+  if (!isAgentLane(v)) {
+    return false;
+  }
+  const { input } = LANE_RULES[v];
+  return input === "page" || input === "summoned";
 }
 
 /**
@@ -830,9 +1000,13 @@ export function isPanelIntent(v: unknown): v is PanelIntent {
     );
   }
   if (kind === "lane") {
-    return isPageLane(v["lane"]);
+    return isIntentLane(v["lane"]);
   }
   return typeof kind === "string" && BARE_INTENT_KINDS.has(kind);
+}
+
+export function isAskPageRequest(v: unknown): v is AskPageRequest {
+  return isObject(v) && v["kind"] === "ask-page";
 }
 
 export function isPaletteIntentRequest(v: unknown): v is PaletteIntentRequest {
@@ -867,7 +1041,16 @@ function isCandidate(v: unknown): v is ResolveCandidate {
 }
 
 export function isResolvedItem(v: unknown): v is ResolvedItem {
-  return isCandidate(v) && typeof (v as { modifiedAt?: unknown })["modifiedAt"] === "number";
+  if (!isCandidate(v)) {
+    return false;
+  }
+  const item = v as { modifiedAt?: unknown; branch?: unknown };
+  // `branch` is optional, but present means sendable: `parseItem` drops any
+  // other, so one arriving here was not written by this client.
+  return (
+    typeof item["modifiedAt"] === "number" &&
+    (item["branch"] === undefined || isSendableBranch(item["branch"]))
+  );
 }
 
 /**
@@ -1074,7 +1257,7 @@ export function isAgentError(v: unknown): v is AgentError {
 }
 
 /**
- * The two optional lane inputs, narrowed identically for the run and the poll.
+ * The three optional lane inputs, narrowed identically for the run and the poll.
  *
  * `itemId` is checked for shape only — whether it names a real candidate is a
  * question about a resolve answer this module has never seen, so the handler
@@ -1092,9 +1275,11 @@ export function isAgentError(v: unknown): v is AgentError {
 function hasValidLaneInput(v: Record<string, unknown>): boolean {
   const itemId = v["itemId"];
   const term = v["term"];
+  const resourceRef = v["resourceRef"];
   return (
     (itemId === undefined || (typeof itemId === "string" && itemId !== "")) &&
-    (term === undefined || isNormalisedTerm(term))
+    (term === undefined || isNormalisedTerm(term)) &&
+    (resourceRef === undefined || isNormalisedResourceRef(resourceRef))
   );
 }
 
@@ -1136,7 +1321,10 @@ function isBriefPick(v: unknown): v is BriefPick {
   }
   if (v["kind"] === "tab") {
     const id = v["id"];
-    return typeof id === "number" && Number.isInteger(id) && id >= 0;
+    const url = v["url"];
+    // The url is checked only when present: the brief page's picks carry none.
+    const urlOk = url === undefined || (typeof url === "string" && safeHttpUrl(url) !== null);
+    return typeof id === "number" && Number.isInteger(id) && id >= 0 && urlOk;
   }
   if (v["kind"] === "passages") {
     // safeHttpUrl, not `typeof === "string"`: the shipped scheme validation
@@ -1167,6 +1355,32 @@ export function isBriefStartRequest(v: unknown): v is BriefStartRequest {
   return picks.every(isBriefPick);
 }
 
+function isBriefQuestion(question: unknown): question is string {
+  return (
+    typeof question === "string" &&
+    question.trim() !== "" &&
+    question.length <= MAX_BRIEF_QUESTION_CHARS
+  );
+}
+
+function isSafePageUrl(url: unknown): url is string {
+  return typeof url === "string" && safeHttpUrl(url) !== null;
+}
+
+export function isBriefPanelStartRequest(v: unknown): v is BriefPanelStartRequest {
+  return (
+    isObject(v) &&
+    v["kind"] === "brief-panel-start" &&
+    isBriefQuestion(v["question"]) &&
+    typeof v["useIndex"] === "boolean" &&
+    isSafePageUrl(v["pageUrl"])
+  );
+}
+
+export function isBriefPanelLatestRequest(v: unknown): v is BriefPanelLatestRequest {
+  return isObject(v) && v["kind"] === "brief-panel-latest" && isSafePageUrl(v["pageUrl"]);
+}
+
 /**
  * `at` is the passage's capture instant, and it is OPTIONAL: absent means "the
  * whole page". So it is checked as an integer only when present — accepting a
@@ -1186,6 +1400,14 @@ export function isPassageDropRequest(v: unknown): v is PassageDropRequest {
 
 export function isPassageClearRequest(v: unknown): v is PassageClearRequest {
   return isObject(v) && v["kind"] === "passage-clear";
+}
+
+export function isTagHistoryClearRequest(v: unknown): v is TagHistoryClearRequest {
+  return isObject(v) && v["kind"] === "tag-history-clear";
+}
+
+export function isTagHistoryClearResponse(v: unknown): v is TagHistoryClearResponse {
+  return isObject(v) && v["kind"] === "tag-history-clear" && typeof v["ok"] === "boolean";
 }
 
 /**
@@ -1347,14 +1569,15 @@ export interface DeployPreflightRequest {
    *  script — so it is guarded here like every other page-supplied value. */
   readonly scope: string;
   /**
-   * The item the panel has ALREADY resolved this page to (`shownItemId`), when
-   * it has one. This is where §4.3's first rung gets its input: the worker has
-   * no way to resolve the page itself at this point, so a request without this
-   * silently skips straight to the binding's `defaultBranch`.
+   * The page's own branch — `item.branch` on the resolve answer the panel
+   * already has (gateway v10.13.0+). This is §4.3's first rung: the worker has
+   * no way to resolve the page itself at this point, so a request without it
+   * falls to the binding's `defaultBranch`.
    *
-   * Untrusted, like `scope` — it arrives from a content script.
+   * Untrusted, like `scope` — it arrives from a content script. The guard checks
+   * only that it is a string; the handler sends it only when `isSendableBranch`
+   * (`1..MAX_BRANCH_LEN`) and otherwise falls back to the binding's default.
    */
-  readonly itemId?: string;
   readonly targetRef?: string;
 }
 
@@ -1456,15 +1679,16 @@ export function isDeployPreflightRequest(v: unknown): v is DeployPreflightReques
     return false;
   }
   const ref = v["targetRef"];
-  const itemId = v["itemId"];
   return (
     isProduct(v["product"]) &&
     typeof v["origin"] === "string" &&
     v["origin"] !== "" &&
     typeof v["scope"] === "string" &&
     v["scope"] !== "" &&
-    (ref === undefined || typeof ref === "string") &&
-    (itemId === undefined || typeof itemId === "string")
+    // Only the type is checked here: an empty or over-long ref is not a reason
+    // to refuse the request — the handler's `isSendableBranch` drops it and
+    // falls back to the binding's default branch.
+    (ref === undefined || typeof ref === "string")
   );
 }
 
@@ -1782,4 +2006,200 @@ export function isServiceBindingsCheckResponse(v: unknown): v is ServiceBindings
 
 export function isServiceBindingsCheckRequest(v: unknown): v is ServiceBindingsCheckRequest {
   return isObject(v) && v["kind"] === "service-bindings-check";
+}
+
+// ── Pre-review on a pull-request page (N8.1) ──────────────────────────────
+
+/**
+ * Ask for the pre-review brief of the page the panel is on. Only the URL
+ * crosses: the worker re-runs `recognise` against its own configured origins
+ * and asks the gateway only for a `pr` recognition, so a content script cannot
+ * steer the request at an arbitrary URL.
+ */
+export interface PrereviewRequest {
+  readonly kind: "prereview";
+  readonly pageUrl: string;
+}
+
+/** The failures that carry nothing but their name. */
+const PREREVIEW_OUTCOMES = [
+  "not_a_pr_page",
+  "unpaired",
+  "unsupported",
+  "unauthorized",
+  "rate_limited",
+  "unreachable",
+  "timeout",
+  "server_error",
+  "malformed",
+] as const;
+
+export type PrereviewOutcome = (typeof PREREVIEW_OUTCOMES)[number];
+
+export type PrereviewResponse =
+  | { readonly kind: "prereview"; readonly ok: true; readonly brief: PrereviewBrief }
+  | {
+      readonly kind: "prereview";
+      readonly ok: false;
+      readonly reason: "unresolved";
+      readonly miss: PrereviewMissReason;
+    }
+  | {
+      readonly kind: "prereview";
+      readonly ok: false;
+      readonly reason: "insufficient_scope";
+      /** Whether the user dismissed the scope hint. The request is sent either
+       *  way; this only decides whether the panel renders the refusal. */
+      readonly dismissed: boolean;
+      readonly scopeGap?: ScopeGap;
+    }
+  | { readonly kind: "prereview"; readonly ok: false; readonly reason: PrereviewOutcome };
+
+/** Hide the pre-review scope hint from now on. */
+export interface PrereviewDismissRequest {
+  readonly kind: "prereview-dismiss";
+}
+
+/** `ok: false` when the flag could not be saved — the hint shows again next time. */
+export type PrereviewDismissResponse =
+  | { readonly kind: "prereview-dismiss"; readonly ok: true }
+  | { readonly kind: "prereview-dismiss"; readonly ok: false };
+
+/** The same bound the clip lookup puts on a page URL. */
+const MAX_PREREVIEW_URL_LEN = 8192;
+
+export function isPrereviewRequest(v: unknown): v is PrereviewRequest {
+  return (
+    isObject(v) &&
+    v["kind"] === "prereview" &&
+    typeof v["pageUrl"] === "string" &&
+    v["pageUrl"] !== "" &&
+    v["pageUrl"].length <= MAX_PREREVIEW_URL_LEN
+  );
+}
+
+/**
+ * Every arm narrowed against its closed list, and the brief through the same
+ * parser the client applied to the wire body — a guard that accepted `string`
+ * for `reason` or `miss` would type-narrow far more than it checks.
+ */
+export function isPrereviewResponse(v: unknown): v is PrereviewResponse {
+  if (!isObject(v) || v["kind"] !== "prereview") return false;
+  if (v["ok"] === true) return parsePrereviewBrief(v["brief"]) !== null;
+  if (v["ok"] !== false) return false;
+  const reason = v["reason"];
+  if (reason === "unresolved") return isPrereviewMissReason(v["miss"]);
+  if (reason === "insufficient_scope") {
+    return (
+      typeof v["dismissed"] === "boolean" &&
+      (v["scopeGap"] === undefined || isScopeGap(v["scopeGap"]))
+    );
+  }
+  return typeof reason === "string" && (PREREVIEW_OUTCOMES as readonly string[]).includes(reason);
+}
+
+export function isPrereviewDismissRequest(v: unknown): v is PrereviewDismissRequest {
+  return isObject(v) && v["kind"] === "prereview-dismiss";
+}
+
+export function isPrereviewDismissResponse(v: unknown): v is PrereviewDismissResponse {
+  return isObject(v) && v["kind"] === "prereview-dismiss" && typeof v["ok"] === "boolean";
+}
+
+// ── The incident record on a page that carries one (N8.2, N8.7, N8.8)
+
+/**
+ * Ask for the assembled incident record of the page the panel is on. Only the
+ * URL crosses: the worker re-runs `recognise` against its own configured
+ * origins and asks the gateway only for a recognition `hasIncidentRecord` admits, so a
+ * content script cannot steer the request at an arbitrary URL.
+ */
+export interface IncidentRequest {
+  readonly kind: "incident";
+  readonly pageUrl: string;
+}
+
+/** The failures that carry nothing but their name. */
+const INCIDENT_OUTCOMES = [
+  "not_an_incident_page",
+  "unpaired",
+  "ambiguous",
+  "unsupported",
+  "unauthorized",
+  "rate_limited",
+  "unreachable",
+  "timeout",
+  "server_error",
+  "malformed",
+] as const;
+
+export type IncidentOutcome = (typeof INCIDENT_OUTCOMES)[number];
+
+export type IncidentResponse =
+  | { readonly kind: "incident"; readonly ok: true; readonly record: IncidentView }
+  | {
+      readonly kind: "incident";
+      readonly ok: false;
+      readonly reason: "miss";
+      readonly miss: IncidentMissReason;
+    }
+  | {
+      readonly kind: "incident";
+      readonly ok: false;
+      readonly reason: "insufficient_scope";
+      /** Whether the user dismissed the scope hint. The request is sent either
+       *  way; this only decides whether the panel renders the refusal. */
+      readonly dismissed: boolean;
+      readonly scopeGap?: ScopeGap;
+    }
+  | { readonly kind: "incident"; readonly ok: false; readonly reason: IncidentOutcome };
+
+/** Hide the incident-record scope hint from now on. */
+export interface IncidentsHintDismissRequest {
+  readonly kind: "incidents-hint-dismiss";
+}
+
+/** `ok: false` when the flag could not be saved — the hint shows again next time. */
+export type IncidentsHintDismissResponse =
+  | { readonly kind: "incidents-hint-dismiss"; readonly ok: true }
+  | { readonly kind: "incidents-hint-dismiss"; readonly ok: false };
+
+/** The same bound the pre-review request puts on a page URL. */
+const MAX_INCIDENT_URL_LEN = 8192;
+
+export function isIncidentRequest(v: unknown): v is IncidentRequest {
+  return (
+    isObject(v) &&
+    v["kind"] === "incident" &&
+    typeof v["pageUrl"] === "string" &&
+    v["pageUrl"] !== "" &&
+    v["pageUrl"].length <= MAX_INCIDENT_URL_LEN
+  );
+}
+
+/**
+ * Every arm narrowed against its closed list, and the record through the same
+ * strictness the client applied to the wire body (`parseIncidentView`).
+ */
+export function isIncidentResponse(v: unknown): v is IncidentResponse {
+  if (!isObject(v) || v["kind"] !== "incident") return false;
+  if (v["ok"] === true) return parseIncidentView(v["record"]) !== null;
+  if (v["ok"] !== false) return false;
+  const reason = v["reason"];
+  if (reason === "miss") return isIncidentMissReason(v["miss"]);
+  if (reason === "insufficient_scope") {
+    return (
+      typeof v["dismissed"] === "boolean" &&
+      (v["scopeGap"] === undefined || isScopeGap(v["scopeGap"]))
+    );
+  }
+  return typeof reason === "string" && (INCIDENT_OUTCOMES as readonly string[]).includes(reason);
+}
+
+export function isIncidentsHintDismissRequest(v: unknown): v is IncidentsHintDismissRequest {
+  return isObject(v) && v["kind"] === "incidents-hint-dismiss";
+}
+
+export function isIncidentsHintDismissResponse(v: unknown): v is IncidentsHintDismissResponse {
+  return isObject(v) && v["kind"] === "incidents-hint-dismiss" && typeof v["ok"] === "boolean";
 }

@@ -6,8 +6,15 @@ body { margin: 0; font-family: system-ui, sans-serif; }
 .popup__lookup[hidden] { display: none; }
 .popup__label { display: block; font-size: 12px; opacity: 0.8; margin-bottom: 4px; }
 .popup__tags { width: 100%; box-sizing: border-box; padding: 6px 8px; margin-bottom: 12px; }
+.popup__suggestions { display: flex; flex-wrap: wrap; gap: 4px; margin: -6px 0 12px; padding: 0; border: 0; min-width: 0; }
+#tag-suggestions[hidden] { display: none; }
+.popup__suggestions button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 2px 8px; cursor: pointer; }
 .popup__actions { display: flex; gap: 8px; }
 .popup__actions button { flex: 1; padding: 8px; cursor: pointer; }
+.popup__shape { display: flex; align-items: center; gap: 12px; margin: 8px 0 0; padding: 0; border: 0; font-size: 12px; }
+.popup__shape-legend { float: left; padding: 0; margin-right: 12px; opacity: 0.8; }
+.popup__shape label { cursor: pointer; }
+.popup__shape:disabled { opacity: 0.6; }
 .popup__status { display: block; margin: 12px 0 0; font-size: 13px; min-height: 1.2em; }
 .popup__related { width: 100%; margin-top: 8px; padding: 8px; cursor: pointer; }
 .queue { margin-top: 12px; border-top: 1px solid rgba(128, 128, 128, 0.3); padding-top: 8px; }
@@ -30,3 +37,6 @@ body { margin: 0; font-family: system-ui, sans-serif; }
 .preview__body { margin-top: 0.5em; max-height: 8em; overflow-y: auto; white-space: pre-wrap; opacity: 0.9; }
 .preview__note { font-size: 0.85rem; opacity: 0.75; }
 .preview__actions { display: flex; gap: 0.5em; margin-top: 0.6em; }
+.popup__actions button[hidden], #scope-guidance[hidden] { display: none; }
+.popup__scope-guidance { margin: 8px 0 0; font-size: 12px; opacity: 0.85; overflow-wrap: break-word; }
+.popup__scope-guidance code { user-select: all; }
